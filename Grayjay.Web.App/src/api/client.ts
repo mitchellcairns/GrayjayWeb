@@ -75,12 +75,12 @@ function prettifyError(message: string): string {
   return first.replace(/^System\.[A-Za-z.]+Exception:\s*/, "").slice(0, 300);
 }
 
-function headers(extra?: Record<string, string>): HeadersInit {
-  return { WindowID, ...extra };
+function headers(extra?: Record<string, string>, windowId = WindowID): HeadersInit {
+  return { WindowID: windowId, ...extra };
 }
 
-export async function get<T = any>(url: string, signal?: AbortSignal): Promise<T> {
-  return handle(await fetch(url, { headers: headers(), credentials: "same-origin", signal }));
+export async function get<T = any>(url: string, signal?: AbortSignal, windowId?: string): Promise<T> {
+  return handle(await fetch(url, { headers: headers(undefined, windowId), credentials: "same-origin", signal }));
 }
 
 export async function post<T = any>(url: string, body?: unknown, signal?: AbortSignal): Promise<T> {

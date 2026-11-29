@@ -1,5 +1,5 @@
 // Typed wrappers for the Grayjay server endpoints used by the PWA.
-import { get, post, del, q, upload } from "./client";
+import { get, post, del, q, upload, WindowID } from "./client";
 
 export interface PagerResult<T> { pagerID?: string; results: T[]; hasMore: boolean; exception?: any }
 
@@ -150,7 +150,7 @@ export const history = {
   next: () => get<PagerResult<any>>("/history/HistoryNextPage"),
   search: (query: string) => get<PagerResult<any>>(`/history/HistoryLoadSearch?query=${q(query)}`),
   remove: (url: string) => get(`/history/RemoveHistory?url=${q(url)}`),
-  position: (url: string) => get<number>(`/history/GetHistoricalPosition?url=${q(url)}`),
+  position: (url: string, signal?: AbortSignal) => get<number>(`/history/GetHistoricalPosition?url=${q(url)}`, signal),
 };
 
 export const handling = {
@@ -164,23 +164,40 @@ export const handling = {
 // survives a page reload (sessionStorage) but this counter didn't, so after a reload videos failed to load ("This video
 // couldn't be loaded") until it caught up. Starting from the clock keeps it rising across reloads.
 let videoRequestId = Date.now();
+// The server keeps one "current video" per window. The next video is loaded ahead of time in a second one, so the
+// playing video's stream, recommendations and comments stay available; when it starts, the two swap roles.
+const detailsWindows = [WindowID, `${WindowID}-next`];
+let detailsWindow = WindowID;
+const latestLoad: Record<string, number> = {};
+const dget = <T,>(url: string, signal?: AbortSignal, windowId = detailsWindow) => get<T>(url, signal, windowId);
+export interface DetailsOptions { signal?: AbortSignal; windowId?: string; preload?: boolean }
 export const details = {
-  videoLoad: async (url: string) => {
-    const requestId = ++videoRequestId;
-    const result = await get<{ video: VideoDetails; local?: any }>(`/details/VideoLoad?url=${q(url)}&requestId=${requestId}`);
-    return { ...result, superseded: requestId !== videoRequestId };
+  videoLoad: async (url: string, o: DetailsOptions = {}) => {
+    const requestId = ++videoRequestId, win = o.windowId ?? detailsWindow;
+    latestLoad[win] = requestId;
+    const result = await dget<{ video: VideoDetails; local?: any }>(`/details/VideoLoad?url=${q(url)}&requestId=${requestId}${o.preload ? "&preload=true" : ""}`, o.signal, win);
+    return { ...result, superseded: requestId !== latestLoad[win] };
   },
-  videoClose: () => get(`/details/VideoClose?requestId=${++videoRequestId}`),
-  sourceAuto: (url: string) => get<SourceDescriptor>(`/details/SourceAuto?url=${q(url)}`),
-  sourceProxy: (url: string, videoIndex: number, audioIndex: number, subtitleIndex = -1, tag = "") =>
-    get<SourceDescriptor>(`/details/SourceProxy?url=${q(url)}&videoIndex=${videoIndex}&audioIndex=${audioIndex}&subtitleIndex=${subtitleIndex}&videoIsLocal=false&audioIsLocal=false&subtitleIsLocal=false&tag=${q(tag)}`),
-  watchProgress: (url: string, seconds: number) => get(`/details/WatchProgress?url=${q(url)}&position=${Math.floor(seconds)}`),
-  commentsLoad: () => get<PagerResult<{ object: any }>>("/details/CommentsLoad"),
-  commentsNext: () => get<PagerResult<{ object: any }>>("/details/CommentsNextPage"),
-  repliesLoad: (commentId: string) => get<PagerResult<{ object: any }>>(`/details/RepliesLoad?commentId=${q(commentId)}`),
-  recommendationsLoad: (url: string) => get<PagerResult<Content>>(`/details/RecommendationsLoad?url=${q(url)}`),
-  recommendationsNext: (url: string) => get<PagerResult<Content>>(`/details/RecommendationsNextPage?url=${q(url)}`),
-  chapters: (url: string) => get<{ name: string; timeStart: number; timeEnd: number; type: number }[]>(`/details/getVideoChapters?url=${q(url)}`),
+  videoClose: (windowId = detailsWindow) => { latestLoad[windowId] = ++videoRequestId; return dget(`/details/VideoClose?requestId=${videoRequestId}`, undefined, windowId); },
+  /** The window that isn't showing the current video: for loading the next one ahead of time. */
+  spareWindow: () => detailsWindows.find((w) => w !== detailsWindow)!,
+  /** The video loaded ahead of time in this window is now the current one. */
+  useWindow: (windowId: string) => {
+    if (windowId === detailsWindow) return;
+    const old = detailsWindow;
+    detailsWindow = windowId;
+    details.videoClose(old).catch(() => { });
+  },
+  sourceAuto: (url: string, o: DetailsOptions = {}) => dget<SourceDescriptor>(`/details/SourceAuto?url=${q(url)}`, o.signal, o.windowId),
+  sourceProxy: (url: string, videoIndex: number, audioIndex: number, subtitleIndex = -1, tag = "", o: DetailsOptions = {}) =>
+    dget<SourceDescriptor>(`/details/SourceProxy?url=${q(url)}&videoIndex=${videoIndex}&audioIndex=${audioIndex}&subtitleIndex=${subtitleIndex}&videoIsLocal=false&audioIsLocal=false&subtitleIsLocal=false&tag=${q(tag)}`, o.signal, o.windowId),
+  watchProgress: (url: string, seconds: number) => dget(`/details/WatchProgress?url=${q(url)}&position=${Math.floor(seconds)}`),
+  commentsLoad: () => dget<PagerResult<{ object: any }>>("/details/CommentsLoad"),
+  commentsNext: () => dget<PagerResult<{ object: any }>>("/details/CommentsNextPage"),
+  repliesLoad: (commentId: string) => dget<PagerResult<{ object: any }>>(`/details/RepliesLoad?commentId=${q(commentId)}`),
+  recommendationsLoad: (url: string) => dget<PagerResult<Content>>(`/details/RecommendationsLoad?url=${q(url)}`),
+  recommendationsNext: (url: string) => dget<PagerResult<Content>>(`/details/RecommendationsNextPage?url=${q(url)}`),
+  chapters: (url: string) => dget<{ name: string; timeStart: number; timeEnd: number; type: number }[]>(`/details/getVideoChapters?url=${q(url)}`),
 };
 
 // ---------- Sources (plugins) ----------

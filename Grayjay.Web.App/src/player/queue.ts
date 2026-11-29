@@ -25,14 +25,24 @@ export const queue = createRoot(() => {
   let pushTimer: number | undefined;
   let pending = false;
 
-  const push = () => {
+  let pushNumber = 0;
+  const push = (delay = 250) => {
     pending = true;
+    const n = ++pushNumber;
     clearTimeout(pushTimer);
     pushTimer = window.setTimeout(async () => {
-      try { await deviceSync.saveQueue(items(), self.clientId); } catch { }
-      pending = false;
-    }, 250);
+      try {
+        await deviceSync.saveQueue(items(), self.clientId);
+        if (n === pushNumber) pending = false;
+      } catch {
+        // Not saved (no connection while the screen is off, say): keep this device's queue and try again. (Giving up
+        // let the server's older queue come back, with videos already played.)
+        if (n === pushNumber) push(Math.min(60000, Math.max(2000, delay * 2)));
+      }
+    }, delay);
   };
+  const pushNow = () => { if (pending) push(0); };
+  addEventListener("online", pushNow);
   const setItems = (l: Content[]) => { setLocal(l); push(); };
 
   const pull = async () => {
@@ -45,7 +55,7 @@ export const queue = createRoot(() => {
   };
   pull();
   on("QueueChanged", () => pull());
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") pull(); });
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { pushNow(); pull(); } });
 
   const has = (url?: string) => !!url && items().some((i) => i.url === url);
   const remove = (url: string) => { if (has(url)) setItems(items().filter((i) => i.url !== url)); };

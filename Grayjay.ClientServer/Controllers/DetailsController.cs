@@ -109,6 +109,41 @@ namespace Grayjay.ClientServer.Controllers
                 }
             }
 
+            /// <summary>
+            /// [GrayjayWeb] The video was loaded ahead of time (the next one in the queue) and hasn't been played yet:
+            /// it isn't in the history and has no tracker until its first progress report.
+            /// </summary>
+            public bool VideoPreloaded { get; set; }
+
+            /// <summary>[GrayjayWeb] True once, for the first progress report of a preloaded video.</summary>
+            public bool TryActivatePreloaded(out long requestId)
+            {
+                lock (_videoLoadsLock)
+                {
+                    requestId = _committedVideoRequestId;
+                    if (_disposed || !VideoPreloaded || _latestVideoRequestId != _committedVideoRequestId)
+                    {
+                        return false;
+                    }
+                    VideoPreloaded = false;
+                    return true;
+                }
+            }
+
+            /// <summary>[GrayjayWeb] Returns false (the caller concludes the tracker) when another video was loaded meanwhile.</summary>
+            public bool TrySetPlaybackTracker(long requestId, PlaybackTracker? tracker)
+            {
+                lock (_videoLoadsLock)
+                {
+                    if (_disposed || requestId != _latestVideoRequestId || VideoPlaybackTracker != null)
+                    {
+                        return false;
+                    }
+                    VideoPlaybackTracker = tracker;
+                    return true;
+                }
+            }
+
             public bool IsCurrentVideoRequest(long requestId)
             {
                 lock (_videoLoadsLock)
@@ -502,7 +537,7 @@ namespace Grayjay.ClientServer.Controllers
 
         static ManagedHttpClient _qualityClient = new ManagedHttpClient();
 
-        private bool ChangeVideo(long requestId, PlatformVideoDetails video, VideoLocal videoLocal)
+        private bool ChangeVideo(long requestId, PlatformVideoDetails video, VideoLocal videoLocal, bool preload = false)
         {
             var state = this.State().DetailsState;
             if (!state.IsCurrentVideoRequest(requestId))
@@ -513,7 +548,8 @@ namespace Grayjay.ClientServer.Controllers
             PlaybackTracker? tracker = null;
             try
             {
-                tracker = video?.GetPlaybackTracker() ?? (video != null ? StatePlatform.GetPlaybackTracker(video.Url) : null);
+                if (!preload) // [GrayjayWeb]
+                    tracker = video?.GetPlaybackTracker() ?? (video != null ? StatePlatform.GetPlaybackTracker(video.Url) : null);
             }
             catch (Exception ex)
             {
@@ -533,9 +569,12 @@ namespace Grayjay.ClientServer.Controllers
             state.ClearDashManifestLocations();
             state.ClearDashSourceSessions();
             state.VideoSubscription = StateSubscriptions.GetSubscription(video?.Author?.Url ?? videoLocal?.Author?.Url);
-            state.VideoHistoryIndex = video != null ? StateHistory.GetHistoryByVideo(video, true) : null;
+            state.VideoPreloaded = preload; // [GrayjayWeb]
+            state.VideoHistoryIndex = video != null && !preload ? StateHistory.GetHistoryByVideo(video, true) : null;
             state._lastWatchPositionChange = DateTime.MinValue;
             state._lastWatchPosition = 0;
+            if (preload)
+                return true; // [GrayjayWeb] the rest (live chat, shared by all windows) belongs to a video that's playing
 
             state.LiveChatManager?.Stop();
             state.LiveChatManager = null;
@@ -705,7 +744,7 @@ namespace Grayjay.ClientServer.Controllers
         }
 
         [HttpGet]
-        public VideoLoadResult VideoLoad(string url, long requestId)
+        public VideoLoadResult VideoLoad(string url, long requestId, bool preload = false)
         {
             var state = this.State().DetailsState;
             if (!state.TryBeginVideoLoad(requestId, out var previousTracker))
@@ -714,7 +753,7 @@ namespace Grayjay.ClientServer.Controllers
                 return VideoLoadResult.CreateSuperseded();
             }
             DetailsState.ConcludePlaybackTracker(previousTracker, "next video load");
-            return LoadVideo(url, requestId);
+            return LoadVideo(url, requestId, preload);
         }
 
         // Returns false when the reload was rejected or superseded, so the caller must not use the loaded video.
@@ -730,7 +769,7 @@ namespace Grayjay.ClientServer.Controllers
             return !LoadVideo(url, requestId).Superseded;
         }
 
-        private VideoLoadResult LoadVideo(string url, long requestId)
+        private VideoLoadResult LoadVideo(string url, long requestId, bool preload = false)
         {
             Logger.i(nameof(DetailsController), "Loading: " + url);
             var state = this.State().DetailsState;
@@ -787,7 +826,7 @@ namespace Grayjay.ClientServer.Controllers
 
             if (contentDetails is PlatformVideoDetails video)
             {
-                if (!ChangeVideo(requestId, video, local))
+                if (!ChangeVideo(requestId, video, local, preload))
                 {
                     return Superseded();
                 }
@@ -3093,7 +3132,23 @@ namespace Grayjay.ClientServer.Controllers
             var state = this.State().DetailsState;
             if (url == null)
                 return false;
-            if (url == state.VideoLoaded?.Url && state.VideoHistoryIndex.Url == url)
+            // [GrayjayWeb] A video loaded ahead of time started playing: now it goes in the history and gets its tracker.
+            if (url == state.VideoLoaded?.Url && state.TryActivatePreloaded(out var preloadRequestId))
+            {
+                var started = state.VideoLoaded;
+                state.VideoHistoryIndex = StateHistory.GetHistoryByVideo(started, true);
+                try
+                {
+                    var tracker = started.GetPlaybackTracker() ?? StatePlatform.GetPlaybackTracker(started.Url);
+                    if (tracker != null && !state.TrySetPlaybackTracker(preloadRequestId, tracker))
+                        DetailsState.ConcludePlaybackTracker(tracker, "superseded preload");
+                }
+                catch (Exception ex)
+                {
+                    Logger.e(nameof(DetailsController), "Failed to get Playback tracker", ex);
+                }
+            }
+            if (url == state.VideoLoaded?.Url && state.VideoHistoryIndex?.Url == url)
             {
                 state.LiveChatManager?.SetVideoPosition(position);
                 try

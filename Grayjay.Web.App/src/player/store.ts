@@ -1,6 +1,7 @@
 // Global playback state. There is exactly one <video> in the app (inside WatchOverlay), so playback survives navigation.
 import { batch, createRoot, createSignal } from "solid-js";
-import { Content, SourceDescriptor, VideoDetails, details, history as historyApi } from "../api";
+import { Content, DetailsOptions, SourceDescriptor, VideoDetails, details, history as historyApi } from "../api";
+import { ApiError } from "../api/client";
 import { pickVideoIndex, targetHeight } from "../lib/quality";
 import { stored } from "../lib/stored";
 import { queue } from "./queue";
@@ -78,6 +79,18 @@ function animateLayoutChange(change: () => void) {
   });
 }
 
+/** [GrayjayWeb] The next video, loaded ahead of time so it can start without waiting for the network. */
+export interface PreparedVideo {
+  url: string; startOverride?: number; video: VideoDetails; startAt: number; source: SourceDescriptor; windowId: string; at: number;
+}
+const PREPARED_MAX_AGE = 10 * 60 * 1000; // stream links expire
+const LOAD_RETRY_DELAYS = [1000, 2000, 5000, 10000, 20000, 30000, 60000, 60000];
+const LOAD_RETRIES_VISIBLE = 3;
+/** The request didn't get through (no network, server restarting), as opposed to a video that can't be played. */
+const isConnectionError = (e: any) => e instanceof ApiError
+  ? [408, 502, 503, 504].includes(e.status) || (e.status >= 520 && e.status <= 530)
+  : e instanceof TypeError || e?.name === "AbortError" || e?.name === "NetworkError";
+
 interface NavBridge {
   setWatchParam: (url: string | null, replace: boolean) => void;
   back: () => void;
@@ -135,32 +148,19 @@ function createPlayerStore() {
     return true;
   }
 
-  async function load(target: string, startOverride?: number) {
-    const token = ++loadToken;
-    queue.remove(target); // playing something you'd queued takes it off the queue
-    batch(() => {
-      setLoading(true);
-      setError(null);
-      setVideo(null);
-      setSource(null);
-      setStarted(false);
-    });
-    try {
-      if (offline.has(target) && await loadLocal(token, target, startOverride)) return;
-      if (token !== loadToken) return;
-      releaseLocal();
-      const [{ video: v, superseded }, position] = await Promise.all([
-        details.videoLoad(target),
-        historyApi.position(target).catch(() => 0),
-      ]);
-      if (token !== loadToken || superseded) return;
-      if (!v) throw new Error("This video couldn't be loaded. Its source may need you to sign in (Sources).");
-      setVideo(v);
-      const duration = v.duration ?? 0;
-      // Resume where you left off unless you'd finished it.
-      setStartAt(startOverride ?? (position && duration && position < duration - 15 ? position : 0));
-      let [src, maxHeight] = await Promise.all([details.sourceAuto(target), targetHeight().catch(() => 0)]);
-      if (token !== loadToken) return;
+  /** Everything needed to play a video. Null when a newer load replaced this one. */
+  async function resolve(target: string, startOverride: number | undefined, o: DetailsOptions) {
+    const [{ video: v, superseded }, position] = await Promise.all([
+      details.videoLoad(target, o),
+      historyApi.position(target, o.signal).catch(() => 0),
+    ]);
+    if (superseded) return null;
+    if (!v) throw new Error("This video couldn't be loaded. Its source may need you to sign in (Sources).");
+    const duration = v.duration ?? 0;
+    // Resume where you left off unless you'd finished it.
+    const startAt = startOverride ?? (position && duration && position < duration - 15 ? position : 0);
+    const source = async () => {
+      let [src, maxHeight] = await Promise.all([details.sourceAuto(target, o), targetHeight().catch(() => 0)]);
       const vi0 = src.videoIndex ?? -1;
       // Default quality for this device/connection (Settings → Playback quality).
       let vi = vi0 >= 0 && maxHeight > 0 ? pickVideoIndex(v.video?.videoSources ?? [], vi0, maxHeight) : vi0;
@@ -173,26 +173,145 @@ function createPlayerStore() {
         if (si < 0 && pref === "on") si = 0;
       }
       if (vi0 >= 0 && (vi !== vi0 || si !== (src.subtitleIndex ?? -1))) {
-        try { src = await details.sourceProxy(target, vi, src.audioIndex ?? -1, si); } catch { }
-        if (token !== loadToken) return;
+        try { src = await details.sourceProxy(target, vi, src.audioIndex ?? -1, si, "", o); } catch { }
       }
-      setSource(src);
+      return src;
+    };
+    return { video: v, startAt, source };
+  }
+
+  // ---------- The next video, loaded ahead of time ----------
+  // [GrayjayWeb] With the screen off, the phone may cut the app's network as soon as a video ends, so the next one is
+  // fetched while the current one still plays (see VideoPlayer, which also preloads its first seconds).
+  const [prepared, setPrepared] = createSignal<PreparedVideo | null>(null);
+  let preparing: { url: string; startOverride?: number; promise: Promise<void> } | null = null;
+  let prepareSkip = { url: "", tries: 0, at: 0 }; // don't keep asking for one that can't be prepared
+  function prepare(target: string, startOverride?: number) {
+    if (target === url() || offline.has(target)) return;
+    const same = (p: { url: string; startOverride?: number } | null) => p?.url === target && p.startOverride === startOverride;
+    const p = prepared();
+    if (same(preparing) || (p && same(p) && Date.now() - p.at < PREPARED_MAX_AGE)) return;
+    if (prepareSkip.url === target && (prepareSkip.tries >= 3 || Date.now() - prepareSkip.at < 10000)) return;
+    const skip = (tries: number) => { prepareSkip = { url: target, tries: (prepareSkip.url === target ? prepareSkip.tries : 0) + tries, at: Date.now() }; };
+    setPrepared(null);
+    const windowId = details.spareWindow();
+    const job = { url: target, startOverride, promise: Promise.resolve() };
+    preparing = job;
+    job.promise = (async () => {
+      try {
+        const signal = AbortSignal.timeout?.(60000);
+        const o = { windowId, preload: true, signal };
+        const r = await resolve(target, startOverride, o);
+        if (!r || preparing !== job) return;
+        if (r.video.isLive) { skip(3); return; } // the live edge moves on: nothing to prepare
+        const source = await r.source();
+        if (preparing === job) { prepareSkip.url = ""; setPrepared({ url: target, startOverride, video: r.video, startAt: r.startAt, source, windowId, at: Date.now() }); }
+      } catch (e) {
+        console.warn("prepare next", e);
+        skip(1);
+      } finally {
+        if (preparing === job) preparing = null;
+      }
+    })();
+  }
+  async function takePrepared(target: string, startOverride?: number): Promise<PreparedVideo | null> {
+    if (preparing?.url === target && preparing.startOverride === startOverride) await preparing.promise;
+    const p = prepared();
+    if (p?.url !== target || p.startOverride !== startOverride) return null;
+    setPrepared(null);
+    return Date.now() - p.at < PREPARED_MAX_AGE ? p : null;
+  }
+
+  // ---------- Loading, with retries ----------
+  /** A load that couldn't reach the server is being retried. */
+  const [reconnecting, setReconnecting] = createSignal(false);
+  let failedOffline: { url: string; startOverride?: number } | null = null; // gave up on the connection: tried again later
+  let wakeRetry: (() => void) | null = null;
+  let attempt: { since: number; abort: AbortController } | null = null;
+
+  async function load(target: string, startOverride?: number) {
+    const token = ++loadToken;
+    attempt?.abort.abort();
+    wakeRetry?.();
+    failedOffline = null;
+    queue.remove(target); // playing something you'd queued takes it off the queue
+    const ready = prepared()?.url === target && prepared()!.startOverride === startOverride;
+    batch(() => {
+      setLoading(true);
+      setError(null);
+      setReconnecting(false);
+      setVideo(null);
+      // A prepared video replaces the old one directly, with no moment in between.
+      if (!ready) setSource(null);
+      setStarted(false);
+    });
+    try {
+      if (offline.has(target) && await loadLocal(token, target, startOverride)) return;
+      if (token !== loadToken) return;
+      releaseLocal();
+      const p = await takePrepared(target, startOverride);
+      if (token !== loadToken) return;
+      if (p) {
+        details.useWindow(p.windowId);
+        batch(() => { setVideo(p.video); setStartAt(p.startAt); setSource(p.source); });
+        return;
+      }
+      if (ready) setSource(null); // it had expired
+      for (let tries = 0; ; tries++) {
+        const abort = new AbortController();
+        const mine = attempt = { since: Date.now(), abort };
+        const timer = setTimeout(() => abort.abort(), 60000);
+        try {
+          const r = await resolve(target, startOverride, { signal: abort.signal });
+          if (token !== loadToken || !r) return;
+          setVideo(r.video);
+          setStartAt(r.startAt);
+          const src = await r.source();
+          if (token !== loadToken) return;
+          setSource(src);
+          return;
+        } catch (e: any) {
+          if (token !== loadToken) return;
+          if (!isConnectionError(e)) throw e;
+          const max = document.visibilityState === "visible" ? LOAD_RETRIES_VISIBLE : LOAD_RETRY_DELAYS.length;
+          if (tries >= max) { failedOffline = { url: target, startOverride }; throw new Error("Couldn't reach your server"); }
+          setReconnecting(true);
+          await new Promise<void>((done) => { wakeRetry = done; setTimeout(done, LOAD_RETRY_DELAYS[tries]); });
+          wakeRetry = null;
+          if (token !== loadToken) return;
+        } finally {
+          clearTimeout(timer);
+          if (attempt === mine) attempt = null;
+        }
+      }
     } catch (e: any) {
       if (token !== loadToken) return;
       setError(e?.message ?? "Couldn't load this video");
     } finally {
-      if (token === loadToken) setLoading(false);
+      if (token === loadToken) { setLoading(false); setReconnecting(false); }
     }
   }
+  // Back online or the screen came back on: don't wait for the next try, nor for a request that got stuck meanwhile.
+  const tryAgainNow = () => {
+    if (!navigator.onLine || document.visibilityState !== "visible") return;
+    wakeRetry?.();
+    if (attempt && Date.now() - attempt.since > 10000) attempt.abort.abort();
+    const f = failedOffline;
+    if (f && f.url === url() && error()) load(f.url, f.startOverride);
+  };
+  addEventListener("online", tryAgainNow);
+  document.addEventListener("visibilitychange", tryAgainNow);
 
   // iOS only lets media start from a user gesture; poking the element synchronously inside the tap "unlocks" it.
   function unlock() {
     const el = videoEl();
-    if (el && el.paused) el.play().then(() => el.pause()).catch(() => { });
+    // (Not at the end of a video, which needs no unlocking: it would start over for a moment.)
+    if (el && el.paused && !el.ended) el.play().then(() => el.pause()).catch(() => { });
   }
 
   return {
     mode, url, preview, video, source, startAt, loading, error, videoEl, setVideoEl, playing, setPlaying, started, setStarted, mediaUrl, setMediaUrl,
+    reconnecting, prepared, prepare,
 
     bindNavigation(bridge: NavBridge) { nav = bridge; },
 
@@ -278,18 +397,23 @@ function createPlayerStore() {
         if (openedViaPush) { openedViaPush = false; nav?.back(); } else nav?.setWatchParam(null, true);
       }
       loadToken++;
+      attempt?.abort.abort();
+      wakeRetry?.();
+      failedOffline = null;
       releaseLocal();
       batch(() => {
         setMode("closed");
         setUrl(null);
         setVideo(null);
         setSource(null);
+        setLoading(false);
+        setReconnecting(false);
         setPreview(null);
       });
       details.videoClose().catch(() => { });
     },
 
-    retry() { const u = url(); if (u) load(u); },
+    retry() { const u = url(); if (u) load(u, failedOffline?.url === u ? failedOffline.startOverride : undefined); },
 
     /**
      * [GrayjayWeb] Playback broke (a dropped connection while the screen was off, stream links that expired):

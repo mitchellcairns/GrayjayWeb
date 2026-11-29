@@ -4,7 +4,8 @@ import { details as detailsApi } from "../api";
 import { bestThumbnail, formatDuration } from "../lib/format";
 import Icon from "../components/Icon";
 import { offline } from "../lib/offline";
-import { player, prefs } from "./store";
+import { PreparedVideo, player, prefs } from "./store";
+import { keepAlive } from "./keepAlive";
 import { QueueButton } from "../components/GlobalSheets";
 import { consumeSuppressedTap } from "./gesture";
 import { toast } from "../components/Toasts";
@@ -85,6 +86,8 @@ export default function VideoPlayer(props: {
   onEnded?: () => void;
   /** Skip to the next queued / Up next video (also the lock-screen "next" button). */
   onNext?: () => void;
+  /** What onEnded would play: loaded ahead of time near the end. */
+  upNext?: () => { url: string; startAt?: number } | null;
   nextTitle?: string;
   /** Previous: restarts this video past 30 s, else back to the video before the last Next (see skip.ts). */
   onPrevious?: () => void;
@@ -144,12 +147,53 @@ export default function VideoPlayer(props: {
         playbackFailed(`Playback error (${err?.code ?? "unknown"})`, HEALABLE.has(err?.category));
       });
       // Shaka buffers by setting playbackRate to 0, which doesn't always fire "waiting": show the spinner from its own event.
-      shakaPlayer.addEventListener("buffering", (e: any) => setWaiting(!!e.buffering));
+      shakaPlayer.addEventListener("buffering", (e: any) => {
+        setWaiting(!!e.buffering);
+        if (e.buffering && !el.paused) holdAwake(); // hidden: waiting for the network mustn't cost us the network
+      });
     }
     return shakaPlayer;
   }
 
   const [usingShaka, setUsingShaka] = createSignal(false);
+
+  // ---------- Next video, ahead of time ----------
+  // [GrayjayWeb] With the screen off there may be no network left once this video ends, so near its end the store
+  // loads the next one and Shaka fetches its manifest and first seconds.
+  let preloaded: { url: string; start: number; audioOnly: boolean; manager: any } | null = null;
+  const dropPreloaded = () => { const m = preloaded?.manager; preloaded = null; m?.destroy().catch(() => { }); };
+  createEffect(on(player.prepared, async (pr: PreparedVideo | null) => {
+    if (!pr) return; // taken by the store: loadSource picks up the manager
+    dropPreloaded();
+    if (!isStreamType(pr.source.type) || !shakaPlayer || (isIOS && pr.source.type.includes("mpegurl"))) return;
+    try {
+      const entry = { url: pr.source.url, start: pr.startAt || 0, audioOnly: prefs.audioOnly(), manager: null as any };
+      entry.manager = await shakaPlayer.preload(entry.url, entry.start, pr.source.type);
+      if (!entry.manager) return;
+      if (player.prepared() !== pr) { entry.manager.destroy().catch(() => { }); return; }
+      preloaded = entry;
+      await entry.manager.waitForFinish();
+    } catch (e) {
+      console.warn("preload next", e);
+      if (preloaded?.url === pr.source.url) dropPreloaded();
+    }
+  }));
+  onCleanup(dropPreloaded);
+  const prepareNext = () => {
+    const left = el.duration - el.currentTime;
+    if (el.paused || !player.started() || player.mediaUrl() !== player.url() || !(left < 60 * Math.max(1, el.playbackRate)) || el.currentTime < 3) return;
+    const next = props.upNext?.();
+    if (!next) return;
+    player.prepare(next.url, next.startAt);
+    if (left < 8 * Math.max(1, el.playbackRate)) holdAwake();
+  };
+  // While hidden: something must keep "playing" until the next video does (see keepAlive).
+  const holdAwake = () => { if (!el.muted) keepAlive.start(); };
+  document.addEventListener("visibilitychange", holdIfLoading);
+  function holdIfLoading() { if (player.url() && ((props.loading && pendingAutoplay !== false) || (recovering() && healResume))) holdAwake(); }
+  createEffect(() => { if (props.error || playError() || !player.url()) keepAlive.stop(); });
+  onCleanup(() => { document.removeEventListener("visibilitychange", holdIfLoading); keepAlive.stop(); });
+
   // A new video is loading (source cleared): stop the old one now (it used to keep playing behind the loading
   // spinner, or behind an error), remembering whether to autoplay what comes next.
   let pendingAutoplay: boolean | null = null;
@@ -194,7 +238,19 @@ export default function VideoPlayer(props: {
           const audioOnly = prefs.audioOnly();
           p.configure({ manifest: { disableVideo: audioOnly }, streaming: { bufferingGoal: audioOnly ? 300 : 40 } });
           setUsingShaka(true);
-          await p.load(src.url, start, src.type);
+          const pre = preloaded;
+          preloaded = null;
+          if (pre && pre.url === src.url && pre.start === start && pre.audioOnly === audioOnly) {
+            try { await p.load(pre.manager); }
+            catch (e: any) {
+              if (e?.code === 7000) throw e; // interrupted by a newer load
+              console.warn("preloaded", e);
+              await p.load(src.url, start, src.type);
+            }
+          } else {
+            pre?.manager.destroy().catch(() => { });
+            await p.load(src.url, start, src.type);
+          }
           // Captions arrive as a text track inside the server's DASH manifest.
           const hasCaptions = (src.subtitleIndex ?? -1) >= 0;
           const tracks = p.getTextTracks?.() ?? [];
@@ -212,6 +268,7 @@ export default function VideoPlayer(props: {
       // Recovered but paused (or the browser wants a tap first): nothing more to wait for.
       if (recovering() && el.paused) setRecovering(false);
     } catch (e: any) {
+      if (e?.code === 7000) return; // Shaka LOAD_INTERRUPTED: something else is loading now
       console.error("load", e);
       playbackFailed(e?.message ? `Couldn't start playback: ${e.message}` : `Couldn't start playback (${e?.code ?? "error"})`,
         HEALABLE.has(e?.category));
@@ -228,6 +285,7 @@ export default function VideoPlayer(props: {
   const [recovering, setRecovering] = createSignal(false);
   let healAttempts = 0, healTimer: number | undefined, healBusy = false, healOkTimer: number | undefined;
   let healAt = 0, healResume = false, healMessage = "", lastAutoplay = false;
+  let gaveUp = false; // the error showing is one that may go away: tried again when the screen comes back on
   const stopHealing = () => {
     clearTimeout(healTimer); healTimer = undefined;
     healAttempts = 0;
@@ -235,21 +293,25 @@ export default function VideoPlayer(props: {
   };
   function playbackFailed(message: string, healable: boolean) {
     clearTimeout(healOkTimer);
-    // Before the video ever played, a couple of quick tries only: it may simply not be playable.
-    const max = player.started() ? HEAL_DELAYS.length : 2;
+    // Before the video ever played, a couple of quick tries only: it may simply not be playable. (Unless the screen
+    // is off: then it's more likely the phone's connection.)
+    const max = player.started() || document.visibilityState !== "visible" ? HEAL_DELAYS.length : 2;
     if (!healable || !props.source || healAttempts >= max) {
       stopHealing();
+      gaveUp = healable && !!props.source;
       setPlayError(message);
       return;
     }
     if (!recovering()) {
       const t = seekTarget() ?? el.currentTime;
       if (t > 0) healAt = t;
+      else if (!player.started()) healAt = props.startAt || 0;
       healResume = player.started() ? !el.paused || waiting() : lastAutoplay;
     }
     healMessage = message;
     setPlayError(null);
     setRecovering(true);
+    if (healResume) holdAwake();
     clearTimeout(healTimer);
     healTimer = window.setTimeout(heal, HEAL_DELAYS[healAttempts++]);
   }
@@ -276,6 +338,7 @@ export default function VideoPlayer(props: {
     }
   }
   const healNow = () => {
+    if (gaveUp && playError() && navigator.onLine && document.visibilityState === "visible") { retryNow(healResume); return; }
     if (!recovering() || healBusy || !navigator.onLine || document.visibilityState !== "visible") return;
     clearTimeout(healTimer);
     heal();
@@ -288,8 +351,9 @@ export default function VideoPlayer(props: {
     clearTimeout(healTimer); clearTimeout(healOkTimer);
   });
   // Another video: whatever was being recovered no longer matters.
-  createEffect(on(() => player.url(), () => { stopHealing(); healAt = 0; }, { defer: true }));
+  createEffect(on(() => player.url(), () => { stopHealing(); healAt = 0; gaveUp = false; }, { defer: true }));
   const onPlayingAgain = () => {
+    keepAlive.stopSoon();
     if (!recovering() && !healAttempts) return;
     setRecovering(false);
     // Playing steadily again: the next failure starts from quick retries.
@@ -297,11 +361,12 @@ export default function VideoPlayer(props: {
     healOkTimer = window.setTimeout(() => { healAttempts = 0; }, 30000);
   };
   // Retry on the error: same spot, fresh links.
-  const retryNow = () => {
+  const retryNow = (resume: boolean) => {
+    gaveUp = false;
     if (props.error || !props.source) { player.retry(); return; }
     const t = seekTarget() ?? el.currentTime;
     if (t > 0) healAt = t;
-    healResume = true;
+    healResume = resume;
     healAttempts = 0;
     healMessage = playError() ?? "Playback error";
     setPlayError(null);
@@ -413,7 +478,16 @@ export default function VideoPlayer(props: {
   // ---------- Chapters & SponsorBlock segments ----------
   const [chapters] = createResource(() => (props.video ? player.url() : null), async (u) => {
     try {
-      const list = await detailsApi.chapters(u!);
+      let list: any[] | undefined;
+      for (let tries = 0; ; tries++) {
+        try { list = await detailsApi.chapters(u!); break; }
+        catch (e) {
+          // A video that started with no connection (screen off): its segments can still be skipped a bit later.
+          if (!(e instanceof TypeError) || tries >= 5) throw e;
+          await new Promise((r) => setTimeout(r, 3000 * 2 ** tries));
+          if (player.url() !== u) return [];
+        }
+      }
       return (list ?? []).map((c: any) => ({ name: c.name ?? "", type: Number(c.type) || 0, timeStart: Number(c.timeStart) || 0, timeEnd: Number(c.timeEnd) || 0 }))
         .filter((c: Chapter) => c.timeEnd > c.timeStart) as Chapter[];
     } catch { return [] as Chapter[]; }
@@ -577,13 +651,19 @@ export default function VideoPlayer(props: {
     });
     const ms = navigator.mediaSession;
     const set = (a: MediaSessionAction, h: MediaSessionActionHandler | null) => { try { ms.setActionHandler(a, h); } catch { } };
-    set("play", () => play());
-    set("pause", () => el.pause());
+    set("play", () => { if (props.loading) pendingAutoplay = true; if (recovering()) healResume = true; play(); });
+    set("pause", () => {
+      // Between two videos (or while reconnecting) there's nothing to pause yet: don't start when it's ready.
+      if (props.loading) pendingAutoplay = false;
+      healResume = false;
+      keepAlive.stop();
+      el.pause();
+    });
     set("seekbackward", (d) => seekBy(-(d.seekOffset ?? 10)));
     set("seekforward", (d) => seekBy(d.seekOffset ?? 10));
     set("seekto", (d) => { if (d.seekTime != null) seekTo(d.seekTime); });
     set("stop", () => player.close());
-    set("nexttrack", props.onNext ? () => props.onNext!() : null);
+    set("nexttrack", props.onNext ? () => { if (!el.paused || el.ended) holdAwake(); props.onNext!(); } : null);
     // Automatic picture-in-picture when you switch away (Chrome/Edge desktop call this; others ignore it).
     set("enterpictureinpicture" as MediaSessionAction, prefs.popOut() && !prefs.audioOnly()
       ? async () => { try { await el.requestPictureInPicture(); } catch { } } : null);
@@ -758,12 +838,12 @@ export default function VideoPlayer(props: {
         onCanPlay={() => setWaiting(false)}
         onSeeking={() => setWaiting(true)}
         onSeeked={() => { setWaiting(false); setSeekTarget(null); setTime(el.currentTime); updatePositionState(); }}
-        onTimeUpdate={() => { if (frozen() && el.currentTime !== stuckAt) setFrozen(false); if (!playing()) setTime(el.currentTime); updateBuffered(); reportProgress(); }}
+        onTimeUpdate={() => { if (frozen() && el.currentTime !== stuckAt) setFrozen(false); if (!playing()) setTime(el.currentTime); updateBuffered(); reportProgress(); prepareNext(); }}
         onDurationChange={() => { setDuration(isFinite(el.duration) ? el.duration : 0); updatePositionState(); }}
         onRateChange={() => { if (el.playbackRate > 0) setRate(el.playbackRate); updatePositionState(); }}
         onVolumeChange={() => { setVolume(el.volume); setMuted(el.muted); prefs.setVolume(el.volume); prefs.setMuted(el.muted); }}
         onProgress={updateBuffered}
-        onEnded={() => { setPlaying(false); reportProgress(true); props.onEnded?.(); }}
+        onEnded={() => { setPlaying(false); reportProgress(true); if (props.onNext) holdAwake(); props.onEnded?.(); }}
         onError={() => {
           // Shaka reports its own errors. Aborted loads (a new source) aren't failures. An unsupported source after the
           // video already played is a stream link that stopped working, so that one is worth recovering too.
@@ -790,9 +870,9 @@ export default function VideoPlayer(props: {
       </Show>
 
       <Show when={(props.loading || waiting() || frozen() || (recovering() && !playing())) && !props.error && !playError()}>
-        <div class="vp-center" classList={{ recovering: recovering() }}>
+        <div class="vp-center" classList={{ recovering: recovering() || player.reconnecting() }}>
           <div class="spinner vp-spinner" />
-          <Show when={recovering() && !props.mini}><p class="vp-recover">Reconnecting…</p></Show>
+          <Show when={(recovering() || player.reconnecting()) && !props.mini}><p class="vp-recover">Reconnecting…</p></Show>
         </div>
       </Show>
 
@@ -804,7 +884,7 @@ export default function VideoPlayer(props: {
             <Show when={props.onPrevious && props.hasPreviousVideo}>
               <button class="btn small" onClick={() => props.onPrevious!()}><Icon name="previous" size={16} /> Previous</button>
             </Show>
-            <button class="btn small" onClick={retryNow}>Retry</button>
+            <button class="btn small" onClick={() => retryNow(true)}>Retry</button>
             <Show when={props.onNext}>
               <button class="btn small" onClick={() => props.onNext!()}>Next <Icon name="skip" size={16} /></button>
             </Show>

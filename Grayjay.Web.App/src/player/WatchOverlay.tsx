@@ -238,6 +238,7 @@ export default function WatchOverlay() {
             loading={player.loading()}
             error={player.error()}
             onEnded={playNext}
+            upNext={() => { const q = queue.items()[0]; return skip.canUndoRestart() ? null : q ? { url: q.url, startAt: q.resumeAt } : shownRecs()[0] ? { url: shownRecs()[0].url } : null; }}
             onNext={nextItem() || skip.canUndoRestart() ? playNext : undefined}
             nextTitle={skip.canUndoRestart() ? "Back to where you were" : nextItem()?.name}
             onPrevious={() => skip.previous()}
