@@ -191,7 +191,8 @@ export const details = {
   sourceAuto: (url: string, o: DetailsOptions = {}) => dget<SourceDescriptor>(`/details/SourceAuto?url=${q(url)}`, o.signal, o.windowId),
   sourceProxy: (url: string, videoIndex: number, audioIndex: number, subtitleIndex = -1, tag = "", o: DetailsOptions = {}) =>
     dget<SourceDescriptor>(`/details/SourceProxy?url=${q(url)}&videoIndex=${videoIndex}&audioIndex=${audioIndex}&subtitleIndex=${subtitleIndex}&videoIsLocal=false&audioIsLocal=false&subtitleIsLocal=false&tag=${q(tag)}`, o.signal, o.windowId),
-  watchProgress: (url: string, seconds: number) => dget(`/details/WatchProgress?url=${q(url)}&position=${Math.floor(seconds)}`),
+  /** The server takes milliseconds here (and stores, and returns, seconds). */
+  watchProgress: (url: string, seconds: number) => dget(`/details/WatchProgress?url=${q(url)}&position=${Math.floor(seconds * 1000)}`),
   commentsLoad: () => dget<PagerResult<{ object: any }>>("/details/CommentsLoad"),
   commentsNext: () => dget<PagerResult<{ object: any }>>("/details/CommentsNextPage"),
   repliesLoad: (commentId: string) => dget<PagerResult<{ object: any }>>(`/details/RepliesLoad?commentId=${q(commentId)}`),
