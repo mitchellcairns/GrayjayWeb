@@ -11,7 +11,7 @@ import { usePullToRefresh } from "../lib/pull";
 export default function Home() {
   const filter = createSourceFilter("home");
   const enabled = filter.enabled;
-  const pager = createPager(() => home.loadLazy(filter.selected()), home.next, { eagerSecondPage: true });
+  const pager = createPager(() => home.loadLazy(filter.selected()), home.next, { eagerSecondPage: true, current: home.current });
 
   // Load once the enabled sources are known (so a remembered source filter applies), and again when they or the filter change.
   createEffect(on(() => [enabled.state === "ready", filter.selected()] as const, ([ready]) => { if (ready) pager.reload(); }));

@@ -233,7 +233,8 @@ export default function RemoteBrowser(props: { session: RemoteBrowserSession; on
 
   return (
     <Portal>
-      <dialog class="rb" ref={dialog} aria-label="Sign in" onCancel={(e) => e.preventDefault()}>
+      <dialog class="rb" ref={dialog} aria-label="Sign in" onCancel={(e) => e.preventDefault()}
+        onClose={() => { if (!closedByUs) cancel(); /* a second Back closes it whatever onCancel says */ }}>
         <header class="rb-bar">
           <button class="icon-btn" aria-label="Cancel sign-in" onClick={cancel}><Icon name="close" /></button>
           <div class="rb-url">

@@ -1,6 +1,7 @@
 import { For, Match, Show, Switch, createResource, createSignal } from "solid-js";
 import { sources } from "../api";
 import { toastError } from "./Toasts";
+import { quiet } from "../lib/quiet";
 
 interface Field {
   type: string; // toggle | dropdown | group_flat | (others shown read-only)
@@ -21,7 +22,7 @@ interface Field {
  * saves immediately, and fields whose dependency toggle is off are hidden like in the Grayjay apps.
  */
 export default function SourceSettingsForm(props: { id: string }) {
-  const [settings] = createResource(() => props.id, (id) => sources.settings(id));
+  const [settings, { refetch }] = quiet(createResource(() => props.id, (id) => sources.settings(id)));
   const [values, setValues] = createSignal<Record<string, string> | null>(null);
   const current = () => values() ?? (settings()?.object as Record<string, string> | undefined) ?? {};
 
@@ -79,7 +80,10 @@ export default function SourceSettingsForm(props: { id: string }) {
   const groups = () => (settings()?.fields ?? []).filter((f: Field) => f.type === "group_flat");
 
   return (
-    <Show when={settings()} fallback={<Show when={settings.loading}><div class="feed-status"><div class="spinner" /></div></Show>}>
+    <Show when={settings()} fallback={<>
+      <Show when={settings.loading}><div class="feed-status"><div class="spinner" /></div></Show>
+      <Show when={settings.error}><div class="feed-status">{(settings.error as Error).message} <button class="btn small" onClick={() => refetch()}>Try again</button></div></Show>
+    </>}>
       <div class="stack source-settings">
         <For each={groups().filter((g: Field) => !/advanced/i.test(g.property))}>{(g) => <FieldView f={g} />}</For>
         <Show when={loose().length}>

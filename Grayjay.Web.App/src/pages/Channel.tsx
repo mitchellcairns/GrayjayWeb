@@ -11,6 +11,7 @@ import { toast, toastError } from "../components/Toasts";
 import PageHeader from "../shell/PageHeader";
 import Icon from "../components/Icon";
 import { hidden } from "../lib/hidden";
+import { quiet } from "../lib/quiet";
 import "./Channel.css";
 
 const TYPE_LABELS: Record<string, string> = { VIDEOS: "Videos", STREAMS: "Live", LIVE: "Live now", SHORTS: "Shorts", POSTS: "Posts" };
@@ -24,7 +25,7 @@ export default function Channel() {
   const [params] = useSearchParams();
   const url = () => (typeof params.url === "string" ? params.url : "");
 
-  const [ch] = createResource(url, (u) => channelApi.load(u));
+  const [ch, { refetch: reloadChannel }] = quiet(createResource(url, (u) => channelApi.load(u)));
   // Subscriptions are stored under the channel's canonical URL (e.g. /channel/UC…), not the handle URL you may have opened.
   const canonicalUrl = () => ch()?.url || url();
   const [subscribed, { mutate }] = createResource(() => (ch.loading ? undefined : canonicalUrl()), (u) => subscriptions.isSubscribed(u).catch(() => false));
@@ -135,7 +136,7 @@ export default function Channel() {
           <p class="muted channel-results">Results for “{query()}”</p>
         </Show>
 
-        <Show when={ch.error}><div class="feed-status">{(ch.error as Error).message}</div></Show>
+        <Show when={ch.error}><div class="feed-status">{(ch.error as Error).message} <button class="btn small" onClick={() => reloadChannel()}>Try again</button></div></Show>
         <Feed pager={videos} hideAuthor allowHidden
           empty={<div class="empty"><h3>{query() ? "No matching videos" : "No videos"}</h3></div>} />
       </main>

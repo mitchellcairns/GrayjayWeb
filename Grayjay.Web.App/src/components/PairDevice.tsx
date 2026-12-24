@@ -2,6 +2,7 @@ import { For, Show, createResource, createSignal, onCleanup } from "solid-js";
 import qrcode from "qrcode-generator";
 import { auth } from "../api";
 import Icon from "./Icon";
+import { quiet } from "../lib/quiet";
 
 function qrSvg(text: string) {
   const qr = qrcode(0, "M");
@@ -12,7 +13,7 @@ function qrSvg(text: string) {
 
 /** Shows a one-time pairing QR code. Scanning it with a phone camera opens the PWA already signed in. */
 export default function PairDevice() {
-  const [data, { refetch }] = createResource(() => auth.pairingCode());
+  const [data, { refetch }] = quiet(createResource(() => auth.pairingCode()));
   const [linkIndex, setLinkIndex] = createSignal(0);
   const [left, setLeft] = createSignal(0);
 
@@ -45,7 +46,9 @@ export default function PairDevice() {
   return (
     <div class="pair-device">
       {/* Reserves about the QR code's room while loading, so the sheet opens at roughly its final height. */}
-      <Show when={data()} fallback={<div class="feed-status" style={{ "min-height": "min(72vw, 280px)" }}><div class="spinner" /></div>}>
+      <Show when={data()} fallback={<div class="feed-status" style={{ "min-height": "min(72vw, 280px)" }}><Show when={data.error} fallback={<div class="spinner" />}>
+        <div class="stack"><span>{(data.error as Error).message}</span><button class="btn" onClick={() => refetch()}>Try again</button></div>
+      </Show></div>}>
         <Show when={link()} fallback={<p class="muted">No network address found for this server. Connect it to Wi-Fi or Tailscale.</p>}>
           <div class="qr" innerHTML={qrSvg(link()!.url)} aria-label="Pairing QR code" />
           <p class="muted" style={{ "text-align": "center" }}>Scan with your phone's camera, then tap <b>Add to Home Screen</b> for the app experience.</p>

@@ -6,6 +6,7 @@ import { on } from "../api/socket";
 import Icon from "../components/Icon";
 import { toast, toastError } from "../components/Toasts";
 import { iconOf } from "./Sources";
+import { quiet } from "../lib/quiet";
 import { YOUTUBE_CHANNEL_SWITCHER, isYouTube, signInAndWait } from "../lib/signin";
 import "./Setup.css";
 
@@ -43,7 +44,7 @@ function qrSvg(text: string) {
 export default function Setup() {
   const navigate = useNavigate();
   const [step, setStep] = createSignal<Step>("welcome");
-  const [status, { refetch: refetchStatus }] = createResource(() => setup.status());
+  const [status, { refetch: refetchStatus }] = quiet(createResource(() => setup.status()));
   const index = () => steps.indexOf(step());
   const next = () => setStep(steps[Math.min(steps.length - 1, index() + 1)]);
   const back = () => setStep(steps[Math.max(0, index() - 1)]);

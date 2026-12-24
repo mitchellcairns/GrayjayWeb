@@ -2,7 +2,7 @@
 // devices through the server; cached in localStorage so it shows instantly and survives a flaky connection.
 import { createRoot } from "solid-js";
 import { Content, deviceSync } from "../api";
-import { on } from "../api/socket";
+import { on, onConnected } from "../api/socket";
 import { stored } from "../lib/stored";
 import { self } from "../lib/self";
 
@@ -24,6 +24,20 @@ export const queue = createRoot(() => {
   const [previous, setPreviousRaw] = stored<Content | null>("gj.queue.previous", null);
   let pushTimer: number | undefined;
   let pending = false;
+  // Until the server's queue has been read once, this device only knows its own old copy (or nothing, when it was just
+  // paired). Sending that would replace the queue on every device, so the first read merges this device's changes instead.
+  let synced = false;
+  const known = new Set(items().map((i) => i.url));
+  const mergeInto = (server: Content[]) => {
+    const mine = items(), there = new Set(server.map((i) => i.url)), here = new Set(mine.map((i) => i.url));
+    const firstKnown = mine.findIndex((i) => known.has(i.url));
+    const isNew = (i: Content) => !known.has(i.url) && !there.has(i.url);
+    return [
+      ...(firstKnown > 0 ? mine.slice(0, firstKnown).filter(isNew) : []),
+      ...server.filter((i) => here.has(i.url) || !known.has(i.url)),
+      ...mine.slice(Math.max(0, firstKnown)).filter(isNew),
+    ];
+  };
 
   let pushNumber = 0;
   const push = (delay = 250) => {
@@ -32,6 +46,11 @@ export const queue = createRoot(() => {
     clearTimeout(pushTimer);
     pushTimer = window.setTimeout(async () => {
       try {
+        if (!synced) {
+          await pull(); // sends the merged queue itself
+          if (synced) return;
+          throw new Error("The queue hasn't been read yet");
+        }
         await deviceSync.saveQueue(items(), self.clientId);
         if (n === pushNumber) pending = false;
       } catch {
@@ -48,13 +67,21 @@ export const queue = createRoot(() => {
   const pull = async () => {
     try {
       const s = await deviceSync.queue();
-      if (pending) return; // our own newer change is on its way up
+      const first = !synced;
+      synced = true;
+      if (pending && !first) return; // our own newer change is on its way up
       if (!s.saved && items().length) { push(); return; } // first run with sync: upload this device's queue
-      setLocal(s.items ?? []);
+      const l = s.items ?? [];
+      if (pending) { setLocal(mergeInto(l)); push(); return; }
+      // Our own change coming back: keep the same list, or every row is rebuilt (in the middle of dragging one).
+      const cur = items();
+      if (l.length === cur.length && l.every((x, i) => x.url === cur[i].url && x.resumeAt === cur[i].resumeAt && x.name === cur[i].name)) return;
+      setLocal(l);
     } catch { }
   };
   pull();
   on("QueueChanged", () => pull());
+  onConnected(() => pull());
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { pushNow(); pull(); } });
 
   const has = (url?: string) => !!url && items().some((i) => i.url === url);

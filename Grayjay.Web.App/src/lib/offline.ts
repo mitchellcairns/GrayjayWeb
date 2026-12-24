@@ -5,7 +5,7 @@
 // addresses too (the Cache API and OPFS need HTTPS). Playback uses a blob: URL of the stored file.
 import { createRoot, createSignal } from "solid-js";
 import type { Content, VideoDetails } from "../api";
-import { get, post, q } from "../api/client";
+import { ApiError, get, post, q } from "../api/client";
 import { on } from "../api/socket";
 
 export interface ServerDownload {
@@ -140,6 +140,9 @@ async function backgroundFetcher(): Promise<any | null> {
   } catch { return null; }
 }
 
+/** No answer, or the tunnel/proxy answering for a server that's restarting. */
+const isConnectionProblem = (e: any) => e instanceof TypeError || (e instanceof ApiError && e.status >= 500 && e.status !== 550);
+
 function createOffline() {
   const [items, setItems] = createSignal<OfflineItem[]>([]);
   const [loaded, setLoaded] = createSignal(false);
@@ -190,6 +193,18 @@ function createOffline() {
           // If-Range: if the file changed on the server since, it sends the whole file and this starts over.
           headers: received > 0 ? { Range: `bytes=${received}-`, ...(etag ? { "If-Range": etag } : {}) } : {},
         });
+        if (res.status === 416 && received > 0) {
+          // Nothing left to send. All pieces are here already (the app closed while putting them together), or they don't
+          // belong to this file any more.
+          if (+(res.headers.get("content-range")?.match(/\/(\d+)$/)?.[1] ?? -1) === received) {
+            const first = await fetch(`/web/downloads/File?url=${q(url)}`, { credentials: "same-origin", headers: { Range: "bytes=0-0" } }).catch(() => null);
+            mime = first?.headers.get("content-type")?.split(";")[0] || mime;
+            first?.body?.cancel().catch(() => { });
+            return { blob: new Blob(parts, { type: mime }), mime };
+          }
+          await restart();
+          continue;
+        }
         if (!res.ok) {
           let msg = `Couldn't copy the file (${res.status})`;
           try { const j = await res.json(); msg = j.detail || j.error || j.title || msg; } catch { }
@@ -220,7 +235,7 @@ function createOffline() {
         return { blob: new Blob(parts, { type: mime }), mime };
       } catch (e: any) {
         // What didn't make it into a stored piece is fetched again.
-        received -= pending; chunks = []; pending = 0;
+        chunks = []; pending = 0; received = parts.reduce((n, b) => n + b.size, 0);
         if (e?.fatal || attempt >= 6) throw e;
         await new Promise((r) => setTimeout(r, 1500 * Math.min(attempt + 1, 4)));
       }
@@ -251,26 +266,27 @@ function createOffline() {
   }
 
   // Background downloads finishing (the service worker stored the file) or failing.
-  const bgWaiters = new Map<string, (r: { ok: boolean; error?: string }) => void>();
+  type BgResult = { ok: boolean; error?: string; /** Cancelled in the browser's notification. */ aborted?: boolean };
+  const bgWaiters = new Map<string, (r: BgResult) => void>();
   navigator.serviceWorker?.addEventListener("message", (e: MessageEvent) => {
     const m = e.data;
     if (m?.type !== "gj-offline") return;
     refresh();
     if (m.event === "saved") dropJob(m.url);
-    bgWaiters.get(m.url)?.({ ok: m.event === "saved", error: m.error });
+    bgWaiters.get(m.url)?.({ ok: m.event === "saved", error: m.error, aborted: m.event === "aborted" });
   });
 
   /** Follows a background download while the app is open: server progress, then the browser's. */
-  async function followBackground(url: string, bg: any, size?: number) {
+  async function followBackground(url: string, bg: any, size?: number): Promise<BgResult> {
     const reg = await bg.get(BG_PREFIX + url);
     if (!reg) return { ok: !!byUrl(url), error: "The background download stopped" };
     const onProgress = () => {
       if (reg.downloaded > 0) setJob(url, { phase: "device", progress: size ? Math.min(1, reg.downloaded / size) : 0, detail: "Saving to this device (continues if you close the app)" });
-      if (reg.result === "failure") bgWaiters.get(url)?.({ ok: false, error: reg.failureReason || "failed" });
+      if (reg.result === "failure") bgWaiters.get(url)?.({ ok: false, error: reg.failureReason || "failed", aborted: reg.failureReason === "aborted" });
     };
     reg.addEventListener("progress", onProgress);
     try {
-      return await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      return await new Promise<BgResult>((resolve) => {
         bgWaiters.set(url, resolve);
         // Server progress while the browser waits for the file (the app may have been reopened mid-way).
         (async () => {
@@ -322,6 +338,7 @@ function createOffline() {
           setJob(url, { detail: "Downloading on your server (continues if you close the app)" });
           const r = await followBackground(url, bg, s.size);
           if (r.ok) { dropJob(url); return byUrl(url); }
+          if (r.aborted) { dropJob(url); await clearDownloadState(url).catch(() => { }); return undefined; }
           // Didn't work in the background: carry on here while the app is open.
           await putMeta(meta).catch(() => { });
           writePending([...readPending().filter((x) => x.url !== url), { ...p, url }]);
@@ -345,7 +362,11 @@ function createOffline() {
           detail: s.state === "downloading" ? "Downloading on your server" : s.state === "processing" ? "Finishing on your server" : "Waiting on your server",
         });
         await sleep(url, 1500);
-        s = await downloadsApi.status(url);
+        // One missed answer (screen locked, Wi-Fi to mobile, server restarting) doesn't stop the download.
+        for (let misses = 0; ; misses++) {
+          try { s = await downloadsApi.status(url); break; }
+          catch (e) { if (!isConnectionProblem(e) || misses >= 10) throw e; await sleep(url, 3000); }
+        }
       }
 
       if (navigator.storage?.estimate && s.size) {
@@ -364,15 +385,19 @@ function createOffline() {
       return item;
     } catch (e: any) {
       // No connection (fetch itself failed): the server carries on, so pick it up again next time the app opens.
-      const network = e instanceof TypeError;
+      const network = isConnectionProblem(e);
       if (!network) writePending(readPending().filter((x) => x.url !== p.url && x.url !== url));
-      setJob(url, { error: network ? "Lost the connection to your server. It carries on; this continues when you reopen the app." : e?.message ?? "Download failed" });
+      setJob(url, { error: network ? "Lost the connection to your server. It carries on; this continues when it's back." : e?.message ?? "Download failed" });
       throw e;
     } finally {
       running.delete(p.url);
       running.delete(url);
     }
   }
+
+  let resuming = false;
+  /** Downloads this device still wants (run ignores the ones already going). */
+  const resumePending = () => { for (const p of readPending()) if (!byUrl(p.url)) run(p).catch(() => { }); };
 
   return {
     items, loaded, jobs, job,
@@ -387,7 +412,12 @@ function createOffline() {
     /** Downloads that were still going when the app closed (the server kept going): pick them up. Needs the server. */
     async resume() {
       await refresh();
-      for (const p of readPending()) if (!byUrl(p.url)) run(p).catch(() => { });
+      resumePending();
+      if (!resuming) {
+        resuming = true;
+        addEventListener("online", resumePending);
+        document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") resumePending(); });
+      }
       // Background downloads started earlier: show them while they finish (or say if one stopped).
       try {
         const bg = await backgroundFetcher();
@@ -397,7 +427,7 @@ function createOffline() {
           if (active.has(m.url)) {
             setJobs((js) => [...js.filter((j) => j.url !== m.url), { url: m.url, name: m.name, phase: "server", progress: 0, detail: "Continuing in the background" }]);
             running.add(m.url);
-            followBackground(m.url, bg).then((r) => { if (r.ok) dropJob(m.url); else setJob(m.url, { error: `The background download stopped (${r.error}). Retry to continue.` }); })
+            followBackground(m.url, bg).then((r) => { if (r.ok) dropJob(m.url); else if (r.aborted) { dropJob(m.url); clearDownloadState(m.url).catch(() => { }); } else setJob(m.url, { error: `The background download stopped (${r.error}). Retry to continue.` }); })
               .finally(() => running.delete(m.url));
           } else {
             setJobs((js) => [...js.filter((j) => j.url !== m.url), { url: m.url, name: m.name, phase: "device", progress: 0, error: "The download stopped. Retry to continue." }]);

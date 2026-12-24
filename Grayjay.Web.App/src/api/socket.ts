@@ -8,6 +8,10 @@ const handlers = new Map<string, Set<Handler>>();
 const [connected, setConnected] = createSignal(false);
 export { connected };
 
+const OPEN = "gj:open";
+/** (Re)connected: right after pairing, on start, and after being away. Changes sent in between were missed: load again. */
+export const onConnected = (handler: () => void) => on(OPEN, handler);
+
 let socket: WebSocket | null = null;
 let retry = 0;
 let started = false;
@@ -24,6 +28,7 @@ function connect() {
     setConnected(true);
     for (const p of pending) socket?.send(p);
     pending = [];
+    handlers.get(OPEN)?.forEach((h) => h({ type: OPEN, payload: null }));
   });
   socket.addEventListener("message", (ev) => {
     let packet: Packet;

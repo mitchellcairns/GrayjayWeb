@@ -1,6 +1,6 @@
 import { For, Index, Match, Show, Switch, createMemo, createSignal, onCleanup } from "solid-js";
 import { customDialogs } from "../api";
-import { on } from "../api/socket";
+import { connected, on } from "../api/socket";
 import Sheet from "../components/Sheet";
 import { Avatar } from "../components/ContentCard";
 import Icon from "../components/Icon";
@@ -17,7 +17,13 @@ export default function CustomDialogs() {
   const [dialogs, setDialogs] = createSignal<RemoteCustomDialog[]>([]);
   const [dataById, setDataById] = createSignal<Record<string, any>>({});
   const known = new Set(["import", "importSubs", "syncConfirm", "syncStatus"]);
-  const setData = (id: string, data: any) => setDataById((m) => ({ ...m, [id]: data ?? {} }));
+  let lastUpdate = Date.now();
+  const setData = (id: string, data: any) => { lastUpdate = Date.now(); setDataById((m) => ({ ...m, [id]: data ?? {} })); };
+  // Progress only comes over the socket. If that was down when an import finished, nothing ever says so.
+  const [quietFor, setQuietFor] = createSignal(0);
+  const quietTimer = setInterval(() => setQuietFor(Date.now() - lastUpdate), 5000);
+  onCleanup(() => clearInterval(quietTimer));
+  const stalled = () => !connected() || quietFor() > 30000;
 
   const offs = [
     on<any>("CustomDialog", (p) => {
@@ -43,7 +49,7 @@ export default function CustomDialogs() {
     <Show when={current()} keyed>
       {(d) => (
         <Switch>
-          <Match when={d.name === "import"}><ImportDialog dialog={d} act={act} dismiss={() => dismiss(d.id)} /></Match>
+          <Match when={d.name === "import"}><ImportDialog dialog={d} act={act} stalled={stalled()} dismiss={() => dismiss(d.id)} /></Match>
           <Match when={d.name === "importSubs"}><ImportSubsDialog dialog={d} act={act} dismiss={() => dismiss(d.id)} /></Match>
           <Match when={d.name === "syncConfirm"}>
             <Sheet open onClose={() => { act("cancel"); dismiss(d.id); }} title="Link a device?">
@@ -74,7 +80,7 @@ export default function CustomDialogs() {
 
 interface Option { ID: string; Name: string; Count: number; Importing?: boolean; Imported?: boolean; Progress?: number; Warnings?: string[]; Exceptions?: string[] }
 
-function ImportDialog(props: { dialog: RemoteCustomDialog; act: (a: string, d?: unknown) => void; dismiss: () => void }) {
+function ImportDialog(props: { dialog: RemoteCustomDialog; stalled: boolean; act: (a: string, d?: unknown) => void; dismiss: () => void }) {
   const data = () => props.dialog.data;
   // "Settings" import is a no-op upstream, so it isn't offered.
   const options = createMemo<Option[]>(() => {
@@ -100,7 +106,7 @@ function ImportDialog(props: { dialog: RemoteCustomDialog; act: (a: string, d?: 
   const close = () => { props.act("close"); props.dismiss(); };
 
   return (
-    <Sheet open onClose={() => { if (status() === "choice") props.act("choice", "cancel"); if (status() !== "importing") close(); }} title="Import Grayjay backup" dismissible={status() !== "importing"}>
+    <Sheet open onClose={() => { if (status() === "choice") props.act("choice", "cancel"); if (status() !== "importing") close(); else if (props.stalled) props.dismiss(); }} title="Import Grayjay backup" dismissible={status() !== "importing" || props.stalled}>
       <Switch>
         <Match when={status() === "choice"}>
           <div class="stack">
@@ -148,7 +154,12 @@ function ImportDialog(props: { dialog: RemoteCustomDialog; act: (a: string, d?: 
                 )}
               </Index>
             </div>
-            <Show when={status() === "importing"}><p class="faint" style={{ "font-size": "13px" }}>{data().ImportStatus ?? "Importing…"} Keep this open; large libraries can take a few minutes.</p></Show>
+            <Show when={status() === "importing"}><p class="faint" style={{ "font-size": "13px" }}>{data().ImportStatus ?? "Importing…"} Keep this open; large libraries can take a few minutes.</p>
+              <Show when={props.stalled}>
+                <p class="faint" style={{ "font-size": "13px" }}>No news from the server for a while. The import carries on there, so you can close this and check your library.</p>
+                <button class="btn block" onClick={props.dismiss}>Close</button>
+              </Show>
+            </Show>
             <Show when={status() === "finished"}>
               <Show when={importing().some((o) => (o.Exceptions?.length ?? 0) > 0)}>
                 <details class="card" style={{ "font-size": "13px" }}>

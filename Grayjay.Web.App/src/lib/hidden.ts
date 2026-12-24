@@ -1,7 +1,7 @@
 // Creators you never want to see again: kept on the server (so every device agrees), filtered here in every feed.
 import { createMemo, createRoot, createSignal } from "solid-js";
 import { AuthorLink, HiddenCreator, hiddenCreators } from "../api";
-import { on } from "../api/socket";
+import { on, onConnected } from "../api/socket";
 
 const keyOf = (platform?: string, id?: string) => (platform && id ? `${platform}:${id}` : "");
 
@@ -20,6 +20,7 @@ export const hidden = createRoot(() => {
   };
   refresh();
   on("HiddenCreatorsChanged", () => refresh());
+  onConnected(refresh);
 
   const fromAuthor = (a: AuthorLink): HiddenCreator => ({ url: a.url, name: a.name, thumbnail: a.thumbnail, platform: a.id?.platform, id: a.id?.value });
 

@@ -4,6 +4,7 @@ import { on } from "../api/socket";
 import Icon from "../components/Icon";
 import Sheet from "../components/Sheet";
 import SourceSettingsForm from "../components/SourceSettingsForm";
+import { quiet } from "../lib/quiet";
 import { YOUTUBE_CHANNEL_SWITCHER, isYouTube, signInAndWait } from "../lib/signin";
 import { toast, toastError } from "../components/Toasts";
 import PageHeader from "../shell/PageHeader";
@@ -27,8 +28,8 @@ function SourceIcon(props: { config?: SourceConfig; size?: number }) {
 }
 
 export default function Sources() {
-  const [enabled, { refetch: refetchEnabled }] = createResource(() => sources.enabled());
-  const [disabled, { refetch: refetchDisabled }] = createResource(() => sources.disabled());
+  const [enabled, { refetch: refetchEnabled }] = quiet(createResource(() => sources.enabled()));
+  const [disabled, { refetch: refetchDisabled }] = quiet(createResource(() => sources.disabled()));
   const [official, { refetch: refetchOfficial }] = createResource(() => sources.official().catch(() => []));
   const [selected, setSelected] = createSignal<string | null>(null);
   const lastSelected = createMemo<string | null>((prev) => selected() ?? prev, null); // shown while the sheet slides closed
@@ -83,7 +84,7 @@ export default function Sources() {
 
         <h2 class="section-title">Enabled</h2>
         <div class="list">
-          <For each={enabled()} fallback={<div class="list-item"><div class="grow muted">No sources enabled yet.</div></div>}>
+          <For each={enabled()} fallback={<div class="list-item"><div class="grow muted">{enabled.error ? `Couldn't load your sources: ${(enabled.error as Error).message}` : enabled.loading ? "Loading…" : "No sources enabled yet."}</div><Show when={enabled.error}><button class="btn small" onClick={refresh}>Try again</button></Show></div>}>
             {(c) => (
               <div class="list-item">
                 <button class="src-main" onClick={() => setSelected(c.id)}>
@@ -151,7 +152,7 @@ export default function Sources() {
 }
 
 function SourceDetailsView(props: { id: string; onChanged: () => void; onRemoved: () => void }) {
-  const [d, { refetch }] = createResource(() => props.id, (id) => sources.details(id));
+  const [d, { refetch }] = quiet(createResource(() => props.id, (id) => sources.details(id)));
   const [signingIn, setSigningIn] = createSignal<"signin" | "channel" | null>(null);
   const [showSettings, setShowSettings] = createSignal(false);
   const [justSignedIn, setJustSignedIn] = createSignal(false);
@@ -185,7 +186,7 @@ function SourceDetailsView(props: { id: string; onChanged: () => void; onRemoved
   };
 
   return (
-    <Show when={d()} fallback={<div class="feed-status" style={{ "min-height": "300px" }}><div class="spinner" /></div>}>
+    <Show when={d()} fallback={<div class="feed-status" style={{ "min-height": "300px" }}><Show when={d.error} fallback={<div class="spinner" />}>{(d.error as Error).message} <button class="btn small" onClick={() => refetch()}>Try again</button></Show></div>}>
       <div class="stack">
         <div class="row">
           <SourceIcon config={d()!.config} size={56} />

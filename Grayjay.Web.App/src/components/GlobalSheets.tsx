@@ -209,22 +209,25 @@ export function QueueList() {
     navigator.vibrate?.(8);
     const target = e.currentTarget as HTMLElement;
     try { target.setPointerCapture(e.pointerId); } catch { }
+    const dragged = queue.items()[index]?.url;
     const move = (ev: PointerEvent) => { pointerY = ev.clientY; update(); };
     const end = () => {
-      target.removeEventListener("pointermove", move);
-      target.removeEventListener("pointerup", end);
-      target.removeEventListener("pointercancel", end);
+      removeEventListener("pointermove", move);
+      removeEventListener("pointerup", end);
+      removeEventListener("pointercancel", end);
       cancelAnimationFrame(raf);
       const d = drag();
       // Reorder and drop the transforms in the same frame, without transitions, so nothing jumps.
       setSettling(true);
       setDrag(null);
-      if (d && d.over !== d.from) queue.moveTo(d.from, d.over);
+      if (d && d.over !== d.from && queue.items()[d.from]?.url === dragged) queue.moveTo(d.from, d.over);
       requestAnimationFrame(() => requestAnimationFrame(() => setSettling(false)));
     };
-    target.addEventListener("pointermove", move);
-    target.addEventListener("pointerup", end);
-    target.addEventListener("pointercancel", end);
+    // On the window: the row can be replaced during the drag (the queue changed on another device), and then its grip
+    // never hears about the end.
+    addEventListener("pointermove", move);
+    addEventListener("pointerup", end);
+    addEventListener("pointercancel", end);
     raf = requestAnimationFrame(autoScroll);
   };
   onCleanup(() => cancelAnimationFrame(raf));
