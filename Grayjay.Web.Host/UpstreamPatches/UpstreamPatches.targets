@@ -6,14 +6,6 @@
     can be checked and removed.
   -->
   <ItemGroup>
-    <UpstreamPatch Include="$(MSBuildThisFileDirectory)../../SyncServer/SyncClient/SyncSocketSession.cs">
-      <Find>$(MSBuildThisFileDirectory)syncserver-direct-pairing.find</Find>
-      <Replace>$(MSBuildThisFileDirectory)syncserver-direct-pairing.replace</Replace>
-    </UpstreamPatch>
-    <UpstreamPatch Include="$(MSBuildThisFileDirectory)../../Grayjay.Engine/Grayjay.Engine/Pagers/DedupContentPager.cs">
-      <Find>$(MSBuildThisFileDirectory)engine-dedup-null-plugin.find</Find>
-      <Replace>$(MSBuildThisFileDirectory)engine-dedup-null-plugin.replace</Replace>
-    </UpstreamPatch>
     <UpstreamPatch Include="$(MSBuildThisFileDirectory)../../Grayjay.Engine/Grayjay.Engine/GrayjayPlugin.cs">
       <Find>$(MSBuildThisFileDirectory)engine-plugin-script-patch.find</Find>
       <Replace>$(MSBuildThisFileDirectory)engine-plugin-script-patch.replace</Replace>

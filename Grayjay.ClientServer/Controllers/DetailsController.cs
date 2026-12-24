@@ -1,4 +1,4 @@
-using GrayjayPlugin = Grayjay.Engine.GrayjayPlugin;
+﻿using GrayjayPlugin = Grayjay.Engine.GrayjayPlugin;
 ﻿using Grayjay.ClientServer.Browser;
 using Grayjay.ClientServer.Database.Indexes;
 using Grayjay.ClientServer.Exceptions;
@@ -54,11 +54,12 @@ namespace Grayjay.ClientServer.Controllers
             public VideoLocal VideoLocal { get; set; }
             public Subscription VideoSubscription { get; set; }
             public DBHistoryIndex VideoHistoryIndex { get; set; }
-            public PlaybackTracker VideoPlaybackTracker { get; set; }
+            public PlaybackTracker? VideoPlaybackTracker { get; set; }
 
             private long _latestVideoRequestId = 0;
             private long _committedVideoRequestId = 0;
             private bool _disposed = false;
+            private IDisposable? _videoClient;
             private readonly object _videoLoadsLock = new object();
 
             private PlaybackTracker? TakePlaybackTracker()
@@ -67,6 +68,27 @@ namespace Grayjay.ClientServer.Controllers
                 VideoPlaybackTracker = null;
                 return tracker;
             }
+
+            public void LoadSourceTracker(PlatformVideoDetails video) => Task.Run(() =>
+            {
+                try
+                {
+                    var tracker = StatePlatform.GetPlaybackTracker(video.Url);
+                    lock (_videoLoadsLock)
+                    {
+                        if (!_disposed && _latestVideoRequestId == _committedVideoRequestId && ReferenceEquals(VideoLoaded, video))
+                        {
+                            VideoPlaybackTracker = tracker;
+                            return;
+                        }
+                    }
+                    ConcludePlaybackTracker(tracker, "superseded load");
+                }
+                catch (Exception ex)
+                {
+                    Logger.e(nameof(DetailsController), "Failed to get Playback tracker", ex);
+                }
+            });
 
             /// <summary>
             /// Starts a video load and takes the current tracker, so its token is released before the plugin loads the next video.
@@ -144,6 +166,54 @@ namespace Grayjay.ClientServer.Controllers
                 }
             }
 
+            private (string Url, DateTime Started, Task<IPlatformContentDetails> Task)? _runningFetch;
+            private static readonly TimeSpan RunningFetchMaxAge = TimeSpan.FromSeconds(20);
+
+            /// <summary>
+            /// [GrayjayWeb] Fetches a video's details, or waits for this window's fetch of the same video that's still
+            /// running. Refreshing the page (or the app trying again after a request got stuck) used to start over next to
+            /// the abandoned fetch, so every refresh made the next one slower. Only a running fetch is shared: a finished one
+            /// may hold stream links that stopped working.
+            /// </summary>
+            public IPlatformContentDetails FetchDetails(string url, Func<string, IPlatformContentDetails> fetch)
+            {
+                TaskCompletionSource<IPlatformContentDetails>? mine = null;
+                Task<IPlatformContentDetails> task;
+                lock (_videoLoadsLock)
+                {
+                    if (_runningFetch is { } running && running.Url == url && DateTime.UtcNow - running.Started < RunningFetchMaxAge)
+                        task = running.Task;
+                    else
+                    {
+                        mine = new TaskCompletionSource<IPlatformContentDetails>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        task = mine.Task;
+                        _runningFetch = (url, DateTime.UtcNow, task);
+                    }
+                }
+                if (mine == null)
+                    return task.GetAwaiter().GetResult();
+                try
+                {
+                    var details = fetch(url);
+                    mine.SetResult(details);
+                    return details;
+                }
+                catch (Exception ex)
+                {
+                    mine.SetException(ex);
+                    _ = task.Exception; // observed: often nobody else is waiting
+                    throw;
+                }
+                finally
+                {
+                    lock (_videoLoadsLock)
+                    {
+                        if (ReferenceEquals(_runningFetch?.Task, task))
+                            _runningFetch = null;
+                    }
+                }
+            }
+
             public bool IsCurrentVideoRequest(long requestId)
             {
                 lock (_videoLoadsLock)
@@ -152,12 +222,40 @@ namespace Grayjay.ClientServer.Controllers
                 }
             }
 
+            public FallbackSourceDescriptor? TryAppendFallbackSources(PlatformVideoDetails video, VideoDescriptor expectedSources,
+                VideoDescriptor fallback, int videoIndex, int audioIndex)
+            {
+                lock (_videoLoadsLock)
+                {
+                    if (_disposed || _latestVideoRequestId != _committedVideoRequestId ||
+                        !ReferenceEquals(VideoLoaded, video) || !ReferenceEquals(video.Video, expectedSources))
+                        return null;
+
+                    var videos = expectedSources.VideoSources ?? Array.Empty<IVideoSource>();
+                    var audios = (expectedSources as UnMuxedVideoDescriptor)?.AudioSources ?? Array.Empty<IAudioSource>();
+                    var fallbackAudios = (fallback as UnMuxedVideoDescriptor)?.AudioSources;
+                    // Keep existing indexes valid if a source selection changed while the plugin was working.
+                    VideoDescriptor combined = expectedSources is UnMuxedVideoDescriptor || fallback is UnMuxedVideoDescriptor
+                        ? new UnMuxedVideoDescriptor { AudioSources = audios.Concat(fallbackAudios ?? Array.Empty<IAudioSource>()).ToArray() }
+                        : new VideoDescriptor();
+                    combined.VideoSources = videos.Concat(fallback.VideoSources ?? Array.Empty<IVideoSource>()).ToArray();
+                    video.Video = combined;
+                    return new FallbackSourceDescriptor
+                    {
+                        Sources = combined,
+                        VideoIndex = videoIndex >= 0 ? videos.Length + videoIndex : -1,
+                        AudioIndex = audioIndex >= 0 ? audios.Length + audioIndex : -1
+                    };
+                }
+            }
+
             /// <summary>
             /// Applies a finished load only if no newer load, close or dispose happened since it began.
             /// On success the previous tracker is returned so the caller concludes it outside the lock.
             /// </summary>
-            public bool TryCommitVideoLoad(long requestId, PlatformVideoDetails? video, VideoLocal? videoLocal, PlaybackTracker? tracker, out PlaybackTracker? previousTracker)
+            public bool TryCommitVideoLoad(long requestId, PlatformVideoDetails? video, VideoLocal? videoLocal, PlaybackTracker? tracker, out PlaybackTracker? previousTracker, IDisposable? videoClient = null)
             {
+                IDisposable? previousClient;
                 lock (_videoLoadsLock)
                 {
                     previousTracker = null;
@@ -173,8 +271,16 @@ namespace Grayjay.ClientServer.Controllers
                     VideoLocal = videoLocal;
                     previousTracker = TakePlaybackTracker();
                     VideoPlaybackTracker = tracker;
-                    return true;
+                    previousClient = _videoClient;
+                    _videoClient = videoClient;
                 }
+                if (!ReferenceEquals(previousClient, videoClient) && previousClient != null)
+                {
+                    ConcludePlaybackTracker(previousTracker, "playback client replacement");
+                    previousTracker = null;
+                    DisposeVideoClient(previousClient);
+                }
+                return true;
             }
 
             /// <summary>
@@ -183,6 +289,8 @@ namespace Grayjay.ClientServer.Controllers
             /// </summary>
             public PlaybackTracker? CloseVideo(long requestId)
             {
+                PlaybackTracker? tracker;
+                IDisposable? client;
                 lock (_videoLoadsLock)
                 {
                     if (requestId < _latestVideoRequestId)
@@ -191,17 +299,43 @@ namespace Grayjay.ClientServer.Controllers
                     }
 
                     _latestVideoRequestId = requestId;
-                    return TakePlaybackTracker();
+                    tracker = TakePlaybackTracker();
+                    client = _videoClient;
+                    _videoClient = null;
                 }
+                if (client != null)
+                {
+                    ConcludePlaybackTracker(tracker, "playback client close");
+                    tracker = null;
+                    DisposeVideoClient(client);
+                }
+                return tracker;
+            }
+
+            private static void DisposeVideoClient(IDisposable? client)
+            {
+                try { client?.Dispose(); }
+                catch (Exception ex) { Logger.w(nameof(DetailsState), "Failed to dispose playback client", ex); }
             }
 
             private PlaybackTracker? MarkDisposed()
             {
+                PlaybackTracker? tracker;
+                IDisposable? client;
                 lock (_videoLoadsLock)
                 {
                     _disposed = true;
-                    return TakePlaybackTracker();
+                    tracker = TakePlaybackTracker();
+                    client = _videoClient;
+                    _videoClient = null;
                 }
+                if (client != null)
+                {
+                    ConcludePlaybackTracker(tracker, "playback client dispose");
+                    tracker = null;
+                    DisposeVideoClient(client);
+                }
+                return tracker;
             }
 
             public static void ConcludePlaybackTracker(PlaybackTracker? tracker, string context)
@@ -537,7 +671,7 @@ namespace Grayjay.ClientServer.Controllers
 
         static ManagedHttpClient _qualityClient = new ManagedHttpClient();
 
-        private bool ChangeVideo(long requestId, PlatformVideoDetails video, VideoLocal videoLocal, bool preload = false)
+        private bool ChangeVideo(long requestId, PlatformVideoDetails video, VideoLocal videoLocal, IDisposable? videoClient = null, bool preload = false)
         {
             var state = this.State().DetailsState;
             if (!state.IsCurrentVideoRequest(requestId))
@@ -546,20 +680,26 @@ namespace Grayjay.ClientServer.Controllers
             }
             video = video ?? videoLocal;
             PlaybackTracker? tracker = null;
+            bool loadSourceTracker = false;
             try
             {
                 if (!preload) // [GrayjayWeb]
-                    tracker = video?.GetPlaybackTracker() ?? (video != null ? StatePlatform.GetPlaybackTracker(video.Url) : null);
+                {
+                    tracker = video?.GetPlaybackTracker();
+                    loadSourceTracker = tracker == null;
+                }
             }
             catch (Exception ex)
             {
                 Logger.e(nameof(DetailsController), "Failed to get Playback tracker", ex);
             }
-            if (!state.TryCommitVideoLoad(requestId, video, videoLocal, tracker, out var previousTracker))
+            if (!state.TryCommitVideoLoad(requestId, video, videoLocal, tracker, out var previousTracker, videoClient))
             {
                 DetailsState.ConcludePlaybackTracker(tracker, "superseded load");
                 return false;
             }
+            if (loadSourceTracker && video != null)
+                state.LoadSourceTracker(video);
             DetailsState.ConcludePlaybackTracker(previousTracker, "video change");
             state.ClearCachedDash();
             state.ReleaseUmpPlayback();
@@ -743,8 +883,15 @@ namespace Grayjay.ClientServer.Controllers
             return this.State().DetailsState.PostLoaded;
         }
 
+        // [GrayjayWeb] The history is kept under the loaded video's URL, which can differ from the one asked for (shorts).
+        private static long GetResumePosition(string url, string? loadedUrl)
+        {
+            var position = loadedUrl != null ? StateHistory.GetHistoryPosition(loadedUrl) : 0;
+            return position > 0 ? position : StateHistory.GetHistoryPosition(url);
+        }
+
         [HttpGet]
-        public VideoLoadResult VideoLoad(string url, long requestId, bool preload = false)
+        public VideoLoadResult VideoLoad(string url, long requestId, bool freshClient = false, bool preload = false)
         {
             var state = this.State().DetailsState;
             if (!state.TryBeginVideoLoad(requestId, out var previousTracker))
@@ -753,7 +900,7 @@ namespace Grayjay.ClientServer.Controllers
                 return VideoLoadResult.CreateSuperseded();
             }
             DetailsState.ConcludePlaybackTracker(previousTracker, "next video load");
-            return LoadVideo(url, requestId, preload);
+            return LoadVideo(url, requestId, freshClient, preload);
         }
 
         // Returns false when the reload was rejected or superseded, so the caller must not use the loaded video.
@@ -769,106 +916,122 @@ namespace Grayjay.ClientServer.Controllers
             return !LoadVideo(url, requestId).Superseded;
         }
 
-        private VideoLoadResult LoadVideo(string url, long requestId, bool preload = false)
+        private VideoLoadResult LoadVideo(string url, long requestId, bool freshClient = false, bool preload = false)
         {
-            Logger.i(nameof(DetailsController), "Loading: " + url);
-            var state = this.State().DetailsState;
-            VideoLoadResult Superseded(Exception? error = null)
+            GrayjayPlugin? client = null;
+            try
             {
-                if (error == null)
+                Logger.i(nameof(DetailsController), "Loading: " + url);
+                var state = this.State().DetailsState;
+                VideoLoadResult Superseded(Exception? error = null)
                 {
-                    Logger.i(nameof(DetailsController), "Discarding a superseded video load: " + url);
+                    if (error == null)
+                    {
+                        Logger.i(nameof(DetailsController), "Discarding a superseded video load: " + url);
+                    }
+                    else
+                    {
+                        Logger.w(nameof(DetailsController), "Discarding a superseded video load that failed: " + url, error);
+                    }
+                    return VideoLoadResult.CreateSuperseded();
+                }
+                VideoLocal local = StateDownloads.GetDownloadedVideo(url);
+                IPlatformContentDetails contentDetails = null;
+                Exception contentDetailsException = null;
+                try
+                {
+                    if (freshClient)
+                    {
+                        client = StatePlatform.GetContentClient(url).GetCopy();
+                        client.OnLog += (config, message) => Logger.i("Plugin [" + config.Name + "]", message);
+                        StatePlatform.InitializeClient(client);
+                        contentDetails = client.GetContentDetails(url);
+                    }
+                    else contentDetails = state.FetchDetails(url, StatePlatform.GetContentDetails); // [GrayjayWeb]
+                }
+                catch(ScriptUnavailableException unex)
+                {
+                    if (!state.IsCurrentVideoRequest(requestId))
+                    {
+                        return Superseded(unex);
+                    }
+                    throw new DialogException(new ExceptionModel()
+                    {
+                        Type = ExceptionModel.EXCEPTION_SCRIPT,
+                        Title = "Video was not available",
+                        Message = unex?.Message ?? "Could not find the video, or it was otherwise not available",
+                        CanRetry = true,
+                        TypeName = nameof(ScriptUnavailableException)
+                    }, unex);
+                }
+                catch(ScriptCaptchaRequiredException captchaEx)
+                {
+                    if (!state.IsCurrentVideoRequest(requestId))
+                    {
+                        return Superseded(captchaEx);
+                    }
+                    throw CreateCaptchaDialogException("video", captchaEx);
+                }
+                catch(Exception ex)
+                {
+                    if (local != null)
+                        ;// StateUI.Toast("Failed to get live video:\n" + ex.Message);
+                    contentDetailsException = ex;
+                }
+                if (local == null && contentDetails is PlatformVideoDetails loaded)
+                    local = StateDownloads.GetDownloadedVideo(loaded.Url);
+                if (local != null)
+                    StateUI.Toast("Offline video loaded");
+
+                if (contentDetails is PlatformVideoDetails video)
+                {
+                    if (!ChangeVideo(requestId, video, local, client, preload))
+                    {
+                        return Superseded();
+                    }
+                    client = null;
+                }
+                else if (local != null)
+                {
+                    if (!ChangeVideo(requestId, null, local))
+                    {
+                        return Superseded();
+                    }
+                }
+                else if (contentDetails == null)
+                {
+                    if (!ChangeVideo(requestId, null, null))
+                    {
+                        return Superseded(contentDetailsException);
+                    }
+                    Logger.e(nameof(DetailsController), "Failed to load video", contentDetailsException);
+                    if (contentDetailsException is TargetInvocationException targetInvocationException && targetInvocationException.InnerException != null)
+                        contentDetailsException = targetInvocationException.InnerException;
+                    throw new DialogException(ExceptionModel.FromException("Video could not load", contentDetailsException));
                 }
                 else
                 {
-                    Logger.w(nameof(DetailsController), "Discarding a superseded video load that failed: " + url, error);
+                    if (!ChangeVideo(requestId, null, null))
+                    {
+                        return Superseded();
+                    }
+                    throw new DialogException(new ExceptionModel()
+                    {
+                        Type = ExceptionModel.EXCEPTION_GENERAL,
+                        Title = "Unsupported Type",
+                        Message = $"Unsupported content type [{contentDetails.GetType().Name}]",
+                        CanRetry = false
+                    });
                 }
-                return VideoLoadResult.CreateSuperseded();
-            }
-            VideoLocal local = StateDownloads.GetDownloadedVideo(url);
-            IPlatformContentDetails contentDetails = null;
-            Exception contentDetailsException = null;
-            try
-            {
-                contentDetails = StatePlatform.GetContentDetails(url);
-            }
-            catch(ScriptUnavailableException unex)
-            {
-                if (!state.IsCurrentVideoRequest(requestId))
-                {
-                    return Superseded(unex);
-                }
-                throw new DialogException(new ExceptionModel()
-                {
-                    Type = ExceptionModel.EXCEPTION_SCRIPT,
-                    Title = "Video was not available",
-                    Message = unex?.Message ?? "Could not find the video, or it was otherwise not available",
-                    CanRetry = true,
-                    TypeName = nameof(ScriptUnavailableException)
-                }, unex);
-            }
-            catch(ScriptCaptchaRequiredException captchaEx)
-            {
-                if (!state.IsCurrentVideoRequest(requestId))
-                {
-                    return Superseded(captchaEx);
-                }
-                throw CreateCaptchaDialogException("video", captchaEx);
-            }
-            catch(Exception ex)
-            {
-                if (local != null)
-                    ;// StateUI.Toast("Failed to get live video:\n" + ex.Message);
-                contentDetailsException = ex;
-            }
-            if (local != null)
-                StateUI.Toast("Offline video loaded");
 
-            if (contentDetails is PlatformVideoDetails video)
-            {
-                if (!ChangeVideo(requestId, video, local, preload))
+                return new VideoLoadResult()
                 {
-                    return Superseded();
-                }
+                    Video = state.VideoLoaded,
+                    Local = state.VideoLocal,
+                    Position = GetResumePosition(url, state.VideoLoaded?.Url) // [GrayjayWeb]
+                };
             }
-            else if (local != null)
-            {
-                if (!ChangeVideo(requestId, null, local))
-                {
-                    return Superseded();
-                }
-            }
-            else if (contentDetails == null)
-            {
-                if (!ChangeVideo(requestId, null, null))
-                {
-                    return Superseded(contentDetailsException);
-                }
-                Logger.e(nameof(DetailsController), "Failed to load video", contentDetailsException);
-                if (contentDetailsException is TargetInvocationException targetInvocationException && targetInvocationException.InnerException != null)
-                    contentDetailsException = targetInvocationException.InnerException;
-                throw new DialogException(ExceptionModel.FromException("Video could not load", contentDetailsException));
-            }
-            else
-            {
-                if (!ChangeVideo(requestId, null, null))
-                {
-                    return Superseded();
-                }
-                throw new DialogException(new ExceptionModel()
-                {
-                    Type = ExceptionModel.EXCEPTION_GENERAL,
-                    Title = "Unsupported Type",
-                    Message = $"Unsupported content type [{contentDetails.GetType().Name}]",
-                    CanRetry = false
-                });
-            }
-
-            return new VideoLoadResult()
-            {
-                Video = state.VideoLoaded,
-                Local = state.VideoLocal
-            };
+            finally { client?.Dispose(); }
         }
 
         [HttpGet]
@@ -970,7 +1133,41 @@ namespace Grayjay.ClientServer.Controllers
         {
             if (string.IsNullOrEmpty(url))
                 return null;
+            var video = this.State().DetailsState.VideoLoaded;
+            if (video?.Url == url)
+            {
+                try
+                {
+                    if (video.GetContentChapters() is { } chapters)
+                        return chapters;
+                }
+                catch (Exception ex)
+                {
+                    Logger.w(nameof(DetailsController), "Failed to get chapters from video details", ex);
+                }
+            }
             return StatePlatform.GetContentChapters(url);
+        }
+
+        [HttpGet]
+        public object? GetSeekThumbnail(string url, long positionMs)
+        {
+            var video = this.State().DetailsState.VideoLoaded;
+            if (video == null || video.Url != url)
+                return null;
+
+            try
+            {
+                var provider = video.GetSeekThumbnailProvider();
+                if (provider == null)
+                    return null;
+                return new { provider.ResolutionMs, Thumbnail = provider.GetThumbnail(positionMs) };
+            }
+            catch (Exception ex)
+            {
+                Logger.w(nameof(DetailsController), "Failed to get seek thumbnail", ex);
+                return null;
+            }
         }
 
 
@@ -2501,6 +2698,39 @@ namespace Grayjay.ClientServer.Controllers
         }
 
         [HttpGet]
+        public FallbackSourceDescriptor? SourceFallback(string url, int videoIndex, int audioIndex, bool videoIsLocal = false, bool audioIsLocal = false)
+        {
+            var state = this.State();
+            var video = EnsureVideoSelection(state, url);
+            var sources = video.Video;
+            var videoSource = videoIsLocal ? null : videoIndex == -999 ? video.Live : sources.VideoSources?.ElementAtOrDefault(videoIndex);
+            var audioSource = audioIsLocal ? null : (sources as UnMuxedVideoDescriptor)?.AudioSources?.ElementAtOrDefault(audioIndex);
+            var source = GetFallbackProvider(videoSource, audioSource);
+            var fallback = source?.GetFallbackSource();
+            if (fallback == null)
+                return null;
+
+            var (fallbackVideo, fallbackAudio) = SelectAutoSourcePair(
+                (fallback.VideoSources ?? Array.Empty<IVideoSource>()).ToList(),
+                (fallback as UnMuxedVideoDescriptor)?.AudioSources?.ToList(), StateWidevine.IsPlaybackAvailable,
+                GrayjaySettings.Instance.Playback.GetPreferredQualityPixelCount(), GrayjaySettings.Instance.Playback.GetPrimaryLanguage());
+            if (fallbackVideo < 0 && fallbackAudio < 0)
+                return null;
+
+            return state.DetailsState.TryAppendFallbackSources(video, sources, fallback, fallbackVideo, fallbackAudio);
+        }
+
+        public static JSSource? GetFallbackProvider(IVideoSource? video, IAudioSource? audio)
+            => new[] { video as JSSource, audio as JSSource }.FirstOrDefault(source => source?.HasFallbackSource == true);
+
+        public class FallbackSourceDescriptor
+        {
+            public VideoDescriptor Sources { get; set; }
+            public int VideoIndex { get; set; }
+            public int AudioIndex { get; set; }
+        }
+
+        [HttpGet]
         public async Task<IActionResult> SourceProxy(int videoIndex, int audioIndex, int subtitleIndex, bool videoIsLocal = false, bool audioIsLocal = false, bool subtitleIsLocal = false, string? tag = null, string? url = null)
         {
             var state = this.State();
@@ -2509,6 +2739,8 @@ namespace Grayjay.ClientServer.Controllers
             var descriptor = await GenerateSourceProxy(state, videoIndex, audioIndex, subtitleIndex, videoIsLocal, audioIsLocal, subtitleIsLocal, null, tag);
             if (!ReferenceEquals(video, state.DetailsState.VideoLoaded) || !ReferenceEquals(local, state.DetailsState.VideoLocal))
                 throw new BadHttpRequestException("Source selection is obsolete", StatusCodes.Status409Conflict);
+            var (sourceVideo, sourceAudio, _) = GetSources(state, videoIndex, audioIndex, subtitleIndex, videoIsLocal, audioIsLocal, subtitleIsLocal);
+            descriptor.HasFallbackSource = GetFallbackProvider(sourceVideo, sourceAudio) != null;
             return Ok(descriptor);
         }
         public static async Task<SourceDescriptor> GenerateSourceProxy(WindowState state, int videoIndex, int audioIndex, int subtitleIndex, bool videoIsLocal = false, bool audioIsLocal = false, bool subtitleIsLocal = false, ProxySettings? proxySettings = null, string? tag = null, bool forceReady = false)
@@ -3127,7 +3359,10 @@ namespace Grayjay.ClientServer.Controllers
         }
 
         [HttpGet]
-        public bool WatchProgress(string url, long position)
+        public bool HasLiveEnded(string url) => StatePlatform.GetContentDetails(url) is PlatformVideoDetails { IsLive: false };
+
+        [HttpGet]
+        public bool WatchProgress(string url, long position, bool startsAtBeginning = false)
         {
             var state = this.State().DetailsState;
             if (url == null)
@@ -3139,8 +3374,10 @@ namespace Grayjay.ClientServer.Controllers
                 state.VideoHistoryIndex = StateHistory.GetHistoryByVideo(started, true);
                 try
                 {
-                    var tracker = started.GetPlaybackTracker() ?? StatePlatform.GetPlaybackTracker(started.Url);
-                    if (tracker != null && !state.TrySetPlaybackTracker(preloadRequestId, tracker))
+                    var tracker = started.GetPlaybackTracker();
+                    if (tracker == null)
+                        state.LoadSourceTracker(started);
+                    else if (!state.TrySetPlaybackTracker(preloadRequestId, tracker))
                         DetailsState.ConcludePlaybackTracker(tracker, "superseded preload");
                 }
                 catch (Exception ex)
@@ -3171,15 +3408,15 @@ namespace Grayjay.ClientServer.Controllers
                 }
                 if (DateTime.Now.Subtract(state._lastWatchPositionChange) > TimeSpan.FromSeconds(1))
                 {
-                    long delta = position - state._lastWatchPosition;
-                    if (delta < 0)
-                        return false;
+                    long delta = Math.Max(0, position - state._lastWatchPosition);
                     state._lastWatchPosition = position;
                     state._lastWatchPositionChange = DateTime.Now;
 
                     Logger.v(nameof(DetailsController), $"Progress {url} - {position} - {delta} (PlaybackTracker: " + (state.VideoPlaybackTracker != null).ToString() + ")");
 
-                    StateHistory.UpdateHistory(video, history, position / 1000, delta);
+                    var umpPlayback = state.UmpPlaybackId != null ? UmpPlaybackRegistry.Get(state.UmpPlaybackId) : null;
+                    startsAtBeginning |= umpPlayback?.LiveSeekableWindowUs() != null && umpPlayback.MediaBaseUs == 0;
+                    StateHistory.UpdateHistory(video, history, video.IsLive && !startsAtBeginning ? 0 : position / 1000, delta);
                     if (state.VideoSubscription != null)// && GrayjaySettings.Instance.Subscriptions.AllowPlaytimeTracking)
                         state.VideoSubscription.UpdateWatchTime((int)(delta / 1000));
                     return true;
@@ -3199,6 +3436,8 @@ namespace Grayjay.ClientServer.Controllers
         {
             public PlatformVideoDetails Video { get; set; }
             public VideoLocal Local { get; set; }
+            /// <summary>[GrayjayWeb] Where you left off, in seconds, so the app needn't ask separately before it can play.</summary>
+            public long Position { get; set; }
             // Set when a newer load or a close replaced this load, so the caller ignores it.
             public bool Superseded { get; set; }
 
@@ -3222,6 +3461,7 @@ namespace Grayjay.ClientServer.Controllers
             public int SubtitleIndex { get; set; }
             public bool SubtitleIsLocal { get; set; }
             public SourceDrm? Drm { get; set; }
+            public bool HasFallbackSource { get; set; }
 
             public SourceDescriptor() { }
             public SourceDescriptor(string url, string type, int videoIndex = -1, int audioIndex = -1, int subtitleIndex = -1, bool videoIsLocal = false, bool audioIsLocal = false, bool subtitleIsLocal = false)

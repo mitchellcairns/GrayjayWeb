@@ -8,7 +8,9 @@
     <OutputType>library</OutputType>
     <RuntimeIdentifiers>win-x86;win-x64;win-arm64;linux-x64;linux-arm;linux-arm64;osx-x64;osx-arm64</RuntimeIdentifiers>
     <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">$(NETCoreSdkPortableRuntimeIdentifier)</RuntimeIdentifier>
-    <AssemblyVersion>1.10.0.0</AssemblyVersion>
+    <!-- [GrayjayWeb] From AppVersion.json, like upstream's build scripts pass it: plugins can require a minimum app version. -->
+    <GrayjayAppVersion>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)AppVersion.json')), '[0-9]+').Value)</GrayjayAppVersion>
+    <AssemblyVersion>1.$(GrayjayAppVersion).0.0</AssemblyVersion>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)'=='Release'">
