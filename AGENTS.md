@@ -178,7 +178,9 @@ location / {
    the server holds until its download is done. Elsewhere (iPhone, Firefox, plain HTTP) the copy runs while the app is open
    and continues from the last saved 8 MB piece when it's reopened. Chrome asks to "download multiple files" when a
    Background Fetch starts without a tap just before it, so the app explains that first (`permission`, `explainFirst` in
-   `src/lib/offline.ts`); never trigger a browser permission question without such an explanation. Server downloads continue from partial files
+   `src/lib/offline.ts`); never trigger a browser permission question without such an explanation.
+   Until that question is answered Chrome never settles `backgroundFetch.fetch()` (nor any later one), and a locked phone can
+   leave a connection open but silent, so every wait in `offline.ts` has a time limit, after which the app copies the file itself. Server downloads continue from partial files
    (`<file>.partial` markers in the downloads folder) after a dropped connection or a restart.
 
 ## Troubleshooting

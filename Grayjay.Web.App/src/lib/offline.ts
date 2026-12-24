@@ -49,9 +49,12 @@ export interface OfflineItem {
 export type JobPhase = "server" | "device";
 export interface Job { url: string; name: string; phase: JobPhase; progress: number; detail?: string; error?: string }
 
+/** Don't wait forever on a connection that went silent. */
+const within = (ms: number): AbortSignal | undefined => AbortSignal.timeout?.(ms);
+
 export const downloadsApi = {
   list: () => get<ServerDownload[]>("/web/downloads/List"),
-  status: (url: string) => get<ServerDownload>(`/web/downloads/Status?url=${q(url)}`),
+  status: (url: string) => get<ServerDownload>(`/web/downloads/Status?url=${q(url)}`, within(15000)),
   start: (url: string, height: number) => post<ServerDownload>(`/web/downloads/Start?url=${q(url)}&height=${height}`),
   remove: (url: string) => post(`/web/downloads/Remove?url=${q(url)}`),
 };
@@ -95,6 +98,14 @@ const readPending = (): Pending[] => { try { return JSON.parse(localStorage.getI
 const writePending = (p: Pending[]) => { try { localStorage.setItem(PENDING_KEY, JSON.stringify(p)); } catch { } };
 
 const CHUNK_FLUSH = 8 * 1024 * 1024;
+/** Nothing arriving for this long means the connection is dead (a locked phone or a network switch leaves it open but silent). */
+const SILENT_MS = 20000;
+/** The first answer may take longer: the server may still be joining video and audio. */
+const ANSWER_MS = 90000;
+/** How long the browser gets to start a background download. While its question is on screen (or was missed) it says nothing at all. */
+const BG_START_MS = 15000;
+/** A background download with the file ready on the server and no progress for this long is taken over by the app. */
+const BG_STALL_MS = 45000;
 const BG_PREFIX = "gj-dl:";
 
 /** A download in progress, kept in IndexedDB (the service worker reads it when a background download finishes). */
@@ -152,7 +163,7 @@ const asksForStorage = /Firefox\//.test(navigator.userAgent);
 export type PermissionKind = "background" | "storage";
 
 /** No answer, or the tunnel/proxy answering for a server that's restarting. */
-const isConnectionProblem = (e: any) => e instanceof TypeError || (e instanceof ApiError && e.status >= 500 && e.status !== 550);
+const isConnectionProblem = (e: any) => e instanceof TypeError || e?.name === "TimeoutError" || (e instanceof ApiError && e.status >= 500 && e.status !== 550);
 
 function createOffline() {
   const [items, setItems] = createSignal<OfflineItem[]>([]);
@@ -227,9 +238,14 @@ function createOffline() {
     let etag = meta.etag;
     const restart = async () => { await clearDownloadState(url).catch(() => { }); await putMeta(meta).catch(() => { }); parts.length = 0; chunks = []; pending = 0; received = 0; };
     for (let attempt = 0; ; attempt++) {
+      const abort = new AbortController();
+      let watchdog = 0;
+      const alive = (ms: number) => { clearTimeout(watchdog); watchdog = window.setTimeout(() => abort.abort(), ms); };
+      const before = received;
       try {
+        alive(ANSWER_MS);
         const res = await fetch(`/web/downloads/File?url=${q(url)}`, {
-          credentials: "same-origin",
+          credentials: "same-origin", signal: abort.signal,
           // If-Range: if the file changed on the server since, it sends the whole file and this starts over.
           headers: received > 0 ? { Range: `bytes=${received}-`, ...(etag ? { "If-Range": etag } : {}) } : {},
         });
@@ -258,7 +274,9 @@ function createOffline() {
         total = range ? +range[1] : (+(res.headers.get("content-length") ?? 0) || total);
         const reader = res.body!.getReader();
         for (; ;) {
+          alive(SILENT_MS);
           const { done: end, value } = await reader.read();
+          clearTimeout(watchdog); // storing a piece may take a while
           if (end) break;
           chunks.push(value); pending += value.byteLength; received += value.byteLength;
           // Hand big pieces to the browser's blob storage (spills to disk) instead of keeping them in memory.
@@ -276,9 +294,10 @@ function createOffline() {
       } catch (e: any) {
         // What didn't make it into a stored piece is fetched again.
         chunks = []; pending = 0; received = parts.reduce((n, b) => n + b.size, 0);
-        if (e?.fatal || attempt >= 6) throw e;
+        if (received > before) attempt = 0; // it's getting there
+        if (e?.fatal || attempt >= 6) throw e?.name === "AbortError" ? new TypeError("The connection dropped") : e;
         await new Promise((r) => setTimeout(r, 1500 * Math.min(attempt + 1, 4)));
-      }
+      } finally { clearTimeout(watchdog); }
     }
   }
 
@@ -320,6 +339,7 @@ function createOffline() {
   async function followBackground(url: string, bg: any, size?: number): Promise<BgResult> {
     const reg = await bg.get(BG_PREFIX + url);
     if (!reg) return { ok: !!byUrl(url), error: "The background download stopped" };
+    let seen = -1, movedAt = Date.now();
     const onProgress = () => {
       if (reg.downloaded > 0) setJob(url, { phase: "device", progress: size ? Math.min(1, reg.downloaded / size) : 0, detail: "Saving to this device (continues if you close the app)" });
       if (reg.result === "failure") bgWaiters.get(url)?.({ ok: false, error: reg.failureReason || "failed", aborted: reg.failureReason === "aborted" });
@@ -328,16 +348,30 @@ function createOffline() {
     try {
       return await new Promise<BgResult>((resolve) => {
         bgWaiters.set(url, resolve);
-        // Server progress while the browser waits for the file (the app may have been reopened mid-way).
+        // Server progress while the browser waits for the file (the app may have been reopened mid-way), then whether the
+        // browser's copy gets anywhere: it can sit paused, or finish without the app hearing about it.
         (async () => {
-          while (bgWaiters.get(url) === resolve && reg.downloaded === 0 && reg.result === "") {
+          while (bgWaiters.get(url) === resolve) {
+            const asked = Date.now();
+            let ready = false;
             try {
               const s = await downloadsApi.status(url);
               size = s.size || size;
-              if (s.state !== "ready") setJob(url, { phase: "server", progress: s.progress, detail: s.state === "error" ? "Interrupted on your server; retrying" : "Downloading on your server (continues if you close the app)" });
+              ready = s.state === "ready";
+              if (reg.downloaded === 0) setJob(url, ready ? { phase: "device", progress: 0, detail: "Waiting for your browser to save it" }
+                : { phase: "server", progress: s.progress, detail: s.state === "error" ? "Interrupted on your server; retrying" : "Downloading on your server (continues if you close the app)" });
             } catch { }
+            onProgress();
             await sleep(url, 2000);
-            if (byUrl(url)) resolve({ ok: true });
+            await refresh();
+            if (byUrl(url)) { resolve({ ok: true }); return; }
+            // Not counted: no connection, the server still busy, or the app asleep in between.
+            if (!ready || reg.downloaded !== seen || Date.now() - asked > 15000) { seen = reg.downloaded; movedAt = Date.now(); }
+            else if (Date.now() - movedAt > BG_STALL_MS) {
+              resolve({ ok: false, error: "stalled" });
+              reg.abort().catch(() => { });
+              return;
+            }
           }
         })();
       });
@@ -347,7 +381,29 @@ function createOffline() {
     }
   }
 
-  async function run(p: Pending, auto = false) {
+  /**
+   * Asks the browser to download it. Chrome answers only once its own question is answered: missed, neither this nor any
+   * later request ever gets a reply. So it gets a moment, and after that the app does the copying itself.
+   */
+  let unanswered = false;
+  async function startBackground(bg: any, url: string, title: string): Promise<boolean> {
+    if (unanswered) return false;
+    let late = false, timer = 0;
+    const hint = window.setTimeout(() => setJob(url, { detail: "Waiting for your answer to your browser's question" }), 1500);
+    const started = bg.fetch(BG_PREFIX + url, [`/web/downloads/File?url=${q(url)}&wait=1`], {
+      title, downloadTotal: 0,
+      icons: [{ src: "/app/pwa-192x192.png", sizes: "192x192", type: "image/png" }],
+    }).then((reg: any) => {
+      unanswered = false;
+      if (late) reg.abort().catch(() => { }); // the app is already copying it
+      return true;
+    }, () => { unanswered = false; return false; });
+    const gaveUp = new Promise<boolean>((resolve) => { timer = window.setTimeout(() => { late = unanswered = true; resolve(false); }, BG_START_MS); });
+    try { return await Promise.race([started, gaveUp]); } finally { clearTimeout(timer); clearTimeout(hint); }
+  }
+
+  /** `auto`: picked up by the app, not just asked for. `here`: copy it in the app, the browser's downloader didn't manage. */
+  async function run(p: Pending, auto = false, here = false) {
     if (running.has(p.url)) return;
     running.add(p.url);
     let url = p.url;
@@ -365,17 +421,14 @@ function createOffline() {
 
       // The browser's own downloader: carries on with the app closed, then the service worker stores the file.
       const bg = await backgroundFetcher();
-      const already = bg && await bg.get(BG_PREFIX + url).catch(() => undefined);
-      const background = !!bg && (!!already || await mayUseBackground(auto));
-      const stayOpen = background ? "" : " (keep the app open)";
-      if (background) {
+      const already = bg && !here && await bg.get(BG_PREFIX + url).catch(() => undefined);
+      const stayOpen = " (keep the app open)";
+      if (already || (bg && !here && !unanswered && await mayUseBackground(auto))) {
         try {
           if (!already && !(await bg.get(BG_PREFIX + url))) {
             await putMeta({ ...meta, background: true });
-            await bg.fetch(BG_PREFIX + url, [`/web/downloads/File?url=${q(url)}&wait=1`], {
-              title: meta.name, downloadTotal: 0,
-              icons: [{ src: "/app/pwa-192x192.png", sizes: "192x192", type: "image/png" }],
-            });
+            // Not answered in time, or refused.
+            if (!(await startBackground(bg, url, meta.name))) throw new Error("No background downloads");
           }
           writePending(readPending().filter((x) => x.url !== p.url && x.url !== url)); // the browser owns it now
           setJob(url, { detail: "Downloading on your server (continues if you close the app)" });
@@ -386,7 +439,10 @@ function createOffline() {
           await putMeta(meta).catch(() => { });
           writePending([...readPending().filter((x) => x.url !== url), { ...p, url }]);
           s = await downloadsApi.status(url).catch(() => s);
-        } catch { /* no background downloads after all (e.g. permission): carry on here */ }
+        } catch { // no background downloads after all (e.g. permission): carry on here
+          await putMeta(meta).catch(() => { });
+          s = await downloadsApi.status(url).catch(() => s);
+        }
       }
 
       let retries = 0;
@@ -470,8 +526,16 @@ function createOffline() {
           if (active.has(m.url)) {
             setJobs((js) => [...js.filter((j) => j.url !== m.url), { url: m.url, name: m.name, phase: "server", progress: 0, detail: "Continuing in the background" }]);
             running.add(m.url);
-            followBackground(m.url, bg).then((r) => { if (r.ok) dropJob(m.url); else if (r.aborted) { dropJob(m.url); clearDownloadState(m.url).catch(() => { }); } else setJob(m.url, { error: `The background download stopped (${r.error}). Retry to continue.` }); })
-              .finally(() => running.delete(m.url));
+            followBackground(m.url, bg).catch((): BgResult => ({ ok: false })).then((r) => {
+              running.delete(m.url);
+              if (r.ok) dropJob(m.url);
+              else if (r.aborted) { dropJob(m.url); clearDownloadState(m.url).catch(() => { }); }
+              else { // carry on here while the app is open
+                const p: Pending = { url: m.url, height: m.height, name: m.name };
+                writePending([...readPending().filter((x) => x.url !== p.url), p]);
+                run(p, true, true).catch(() => { });
+              }
+            });
           } else {
             setJobs((js) => [...js.filter((j) => j.url !== m.url), { url: m.url, name: m.name, phase: "device", progress: 0, error: "The download stopped. Retry to continue." }]);
           }
