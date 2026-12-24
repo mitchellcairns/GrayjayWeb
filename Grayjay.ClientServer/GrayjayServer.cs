@@ -39,6 +39,21 @@ namespace Grayjay.ClientServer
         public WebHostOptions? Web { get; set; } = null;
         public WebAuth? WebAuth { get; private set; } = null;
         public bool IsWebMode => Web != null;
+        /// <summary>[GrayjayWeb] Set before startup by the headless host: plugins start before there's a server instance to ask.</summary>
+        public static bool WebModeHost { get; set; }
+
+        private static bool CanBindIPv6Loopback()
+        {
+            if (!System.Net.Sockets.Socket.OSSupportsIPv6)
+                return false;
+            try
+            {
+                using var socket = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetworkV6, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+                socket.Bind(new IPEndPoint(IPAddress.IPv6Loopback, 0));
+                return true;
+            }
+            catch { return false; }
+        }
         private ConcurrentDictionary<string, string> _tokens = new ConcurrentDictionary<string, string>();
 
         public GrayjayServer(IWindowProvider windowProvider = null, bool isHeadlessMode = false, bool isServerMode = false, bool tokenSecurity = true)
@@ -72,10 +87,9 @@ namespace Grayjay.ClientServer
                 {
                     Logger.Info<GrayjayServer>($"Running in Web mode, listening on {Web.ListenAddress}:{Web.Port}");
                     serverOptions.Listen(Web.ListenAddress, Web.Port);
-                    if (Web.ListenAddress.Equals(IPAddress.Any) && System.Net.Sockets.Socket.OSSupportsIPv6)
-                    {
-                        try { serverOptions.Listen(IPAddress.IPv6Loopback, Web.Port); } catch { }
-                    }
+                    // Kestrel only binds later, and stops altogether when it can't: try first (IPv6 can be turned off in the kernel).
+                    if (Web.ListenAddress.Equals(IPAddress.Any) && CanBindIPv6Loopback())
+                        serverOptions.Listen(IPAddress.IPv6Loopback, Web.Port);
                 }
                 else if (ServerMode)
                 {
@@ -107,12 +121,15 @@ namespace Grayjay.ClientServer
             _app.UseExceptionHandler(o => { });
             if (Web != null)
             {
-                // Must run before websockets, static files and controllers so every non-public route is authenticated.
+                // Must run before static files and controllers so every non-public route is authenticated. (After
+                // UseWebSockets, which only makes WebSocket requests recognisable: the middleware checks where they come from.)
+                _app.UseWebSockets();
                 _app.UseMiddleware<WebAuthMiddleware>();
                 // Static files must run before routing, or the SPA fallback endpoint would shadow them.
                 UseWebAppStaticFiles(_app, Web);
             }
-            _app.UseWebSockets();
+            if (Web == null)
+                _app.UseWebSockets();
             _app.UseRouting();
             _app.MapControllers();
             _app.Lifetime.ApplicationStarted.Register(() =>

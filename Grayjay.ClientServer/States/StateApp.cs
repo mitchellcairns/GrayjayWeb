@@ -130,7 +130,8 @@ namespace Grayjay.ClientServer.States
             Stopwatch sw = Stopwatch.StartNew();
 
             Thread.CurrentThread.Name = "Startup Thread";
-            Grayjay.Engine.Packages.PackageBridge.SupportsUMP = () => GrayjaySettings.Instance.Playback.NativeUmp;
+            Grayjay.Engine.Packages.PackageBridge.SupportsUMP = () => GrayjaySettings.Instance.Playback.NativeUmp
+                && !GrayjayServer.WebModeHost; // [GrayjayWeb] the web app's player can't play native UMP streams
 
             _ = Task.Run(async () =>
             {

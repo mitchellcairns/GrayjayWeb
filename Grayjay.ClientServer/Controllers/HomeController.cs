@@ -42,6 +42,14 @@ namespace Grayjay.ClientServer.Controllers
             state.HomeState.HomePager = home;
             return home.AsPagerResult();
         }
+        /// <summary>[GrayjayWeb] The current page again, without advancing (see SearchCurrent).</summary>
+        [HttpGet]
+        public PagerResult<PlatformContent> HomeCurrent()
+        {
+            var home = EnsureHomePager();
+            lock (home)
+                return home.AsPagerResult(y => y is PlatformVideo ? StateHistory.AddVideoMetadata((PlatformVideo)y) : y);
+        }
         [HttpGet]
         public bool HomeSetInitialPageSize(int initialPageSize)
         {

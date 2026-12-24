@@ -53,11 +53,15 @@ struct Server {
     data_dir: Option<PathBuf>,
     child: Mutex<Option<Child>>,
     quitting: AtomicBool,
+    /// "Restart server" was clicked: not a crash, and starts it again after the supervisor gave up.
+    restart: AtomicBool,
 }
 
 impl Server {
     fn spawn(&self) -> std::io::Result<Child> {
         let log_path = log_dir().join("server.log");
+        // Keep the previous run's log: after a crash that's the one with the reason.
+        let _ = std::fs::rename(&log_path, log_dir().join("server.old.log"));
         let log = std::fs::File::create(&log_path)?;
         let mut cmd = Command::new(&self.exe);
         cmd.env("GRAYJAY_PORT", self.port.to_string())
@@ -118,6 +122,7 @@ fn main() {
         data_dir: std::env::var_os("GRAYJAY_DATA_DIR").map(PathBuf::from),
         child: Mutex::new(None),
         quitting: AtomicBool::new(false),
+        restart: AtomicBool::new(false),
     });
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -288,6 +293,7 @@ fn main() {
                 } else if id == logs_item.id() {
                     let _ = open::that(log_dir());
                 } else if id == restart_item.id() {
+                    server.restart.store(true, Ordering::SeqCst);
                     server.kill(); // the supervisor restarts it
                 } else if id == quit_item.id() {
                     server.quitting.store(true, Ordering::SeqCst);
@@ -315,7 +321,11 @@ fn supervise(server: Arc<Server>, proxy: EventLoopProxy<UserEvent>) {
             }
                 Err(e) => {
                     let _ = proxy.send_event(UserEvent::Status(Status::Failed(format!("couldn't start: {e}"))));
-                    return;
+                    if !wait_for_restart(&server) {
+                        return;
+                    }
+                    recent_crashes.clear();
+                    continue;
                 }
             }
 
@@ -354,16 +364,38 @@ fn supervise(server: Arc<Server>, proxy: EventLoopProxy<UserEvent>) {
                 return;
             }
 
+            if server.restart.swap(false, Ordering::SeqCst) {
+                recent_crashes.clear();
+                continue;
+            }
+
             recent_crashes.retain(|t| t.elapsed() < Duration::from_secs(120));
             recent_crashes.push(Instant::now());
             if recent_crashes.len() >= 5 {
                 let _ = proxy.send_event(UserEvent::Status(Status::Failed("crashed repeatedly — see logs".into())));
-                return;
+                if !wait_for_restart(&server) {
+                    return;
+                }
+                recent_crashes.clear();
+                continue;
             }
             let _ = proxy.send_event(UserEvent::Status(Status::Restarting("server exited".into())));
             std::thread::sleep(Duration::from_secs(2 * recent_crashes.len() as u64));
         }
     });
+}
+
+/// Waits until "Restart server" is clicked. False when the app quits instead.
+fn wait_for_restart(server: &Server) -> bool {
+    loop {
+        if server.quitting.load(Ordering::SeqCst) {
+            return false;
+        }
+        if server.restart.swap(false, Ordering::SeqCst) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
 }
 
 fn exited(server: &Server) -> bool {

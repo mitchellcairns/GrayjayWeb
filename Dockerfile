@@ -49,6 +49,7 @@ RUN RID=$([ "$TARGETARCH" = "arm64" ] && echo linux-arm64 || echo linux-x64) \
     fi \
  && dotnet publish Grayjay.Web.Host/Grayjay.Web.Host.csproj -c Release -r $RID --self-contained true -p:JustCefSkipRuntimeDownload=true -o /out \
  && test -f /out/GrayjayWebServer \
+ && chmod 755 /out/ffmpeg \
  && cp LICENSE.md /out/LICENSE.md
 
 # ---------- 3. Runtime ----------

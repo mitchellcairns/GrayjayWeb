@@ -175,6 +175,8 @@ public class LiveChatManager
                 catch (Exception ex)
                 {
                     Logger.Error<LiveChatManager>("Failed to load live events", ex); 
+                    // Wait longer after each failure (up to 30 s), so a short loss of connection doesn't end the chat for good.
+                    nextIntervalMs = Math.Min(30_000, 1_000L << Math.Min(consecutiveFailures, 5));
                     if (++consecutiveFailures >= 20)
                     {
                         Logger.Warning<LiveChatManager>("Live events failed 20 times in a row; stopping");

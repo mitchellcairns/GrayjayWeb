@@ -106,6 +106,12 @@ namespace Grayjay.ClientServer.Web
                         result.Warnings.Add("Skipped an unreadable history entry");
                         continue;
                     }
+                    // Watched here since the backup was made: keep the newer position.
+                    if (StateHistory.GetHistoryIndex(entry.Video.Url) is { } newer && newer.DateTime >= entry.Date)
+                    {
+                        result.Imported++;
+                        continue;
+                    }
                     var index = StateHistory.GetHistoryByVideo(entry.Video, true, entry.Date);
                     if (index != null)
                         StateHistory.UpdateHistoryPosition(entry.Video, index, true, entry.Position, entry.Date);

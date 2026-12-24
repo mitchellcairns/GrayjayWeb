@@ -179,10 +179,13 @@ namespace Grayjay.ClientServer.Web
         {
             if (ctx.Request.ContentLength > MaxUpload)
                 return null;
+            // The web server's own limit is 30 MB.
+            if (ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+                limit.MaxRequestBodySize = MaxUpload;
             using var ms = new MemoryStream();
             if (ctx.Request.HasFormContentType)
             {
-                var form = await ctx.Request.ReadFormAsync();
+                var form = await ctx.Request.ReadFormAsync(new Microsoft.AspNetCore.Http.Features.FormOptions() { MultipartBodyLengthLimit = MaxUpload });
                 var file = form.Files.FirstOrDefault();
                 if (file == null)
                     return null;

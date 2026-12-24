@@ -11,6 +11,11 @@ $ErrorActionPreference = "Continue"
 $root = $PSScriptRoot
 $out = Join-Path $root "out/GrayjayWeb-$Rid"
 
+# Cloned without Git LFS, the native binaries are small text files: the build would work and the result wouldn't.
+Get-ChildItem (Join-Path $root "Grayjay.ClientServer/deps/$Rid") -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -lt 1000 } | ForEach-Object {
+    if ((Get-Content $_.FullName -TotalCount 1) -match "git-lfs") { throw "$($_.Name) is a Git LFS pointer, not the real file. Run: git lfs install; git lfs pull   then build again." }
+}
+
 Write-Host "==> Building PWA" -ForegroundColor Cyan
 Push-Location (Join-Path $root "Grayjay.Web.App")
 npm ci
@@ -23,13 +28,14 @@ Write-Host "==> Publishing server ($Rid)" -ForegroundColor Cyan
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 dotnet publish (Join-Path $root "Grayjay.Web.Host/Grayjay.Web.Host.csproj") -c Release -r $Rid --self-contained true -p:JustCefSkipRuntimeDownload=true -o (Join-Path $out "server")
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
+$ffmpeg = Join-Path $out "server/ffmpeg"
+if ((Test-Path $ffmpeg) -and (Get-Command chmod -ErrorAction SilentlyContinue)) { chmod 755 $ffmpeg }
 Copy-Item (Join-Path $root "LICENSE.md") (Join-Path $out "LICENSE.md")
 
 Write-Host "==> Building tray app" -ForegroundColor Cyan
 Push-Location (Join-Path $root "Grayjay.Web.Tray")
 $target = switch ($Rid) {
     "win-x64"     { "x86_64-pc-windows-msvc" }
-    "win-arm64"   { "aarch64-pc-windows-msvc" }
     "linux-x64"   { "x86_64-unknown-linux-gnu" }
     "linux-arm64" { "aarch64-unknown-linux-gnu" }
     "osx-x64"     { "x86_64-apple-darwin" }

@@ -180,6 +180,11 @@ namespace Grayjay.ClientServer.RemoteBrowser
             Directory.CreateDirectory(profileDir);
             // A reused profile still holds the previous run's port file; never connect to that stale endpoint.
             try { File.Delete(Path.Combine(profileDir, "DevToolsActivePort")); } catch { }
+            // Nor its lock when it was killed: in a new container (another host name) Chromium takes it for a different
+            // computer using the profile and refuses to start. None of our own browsers has it open at this point.
+            if (persistentProfile && !OperatingSystem.IsWindows())
+                foreach (var name in new[] { "SingletonLock", "SingletonSocket", "SingletonCookie" })
+                    try { File.Delete(Path.Combine(profileDir, name)); } catch { }
             var psi = new ProcessStartInfo(exe)
             {
                 UseShellExecute = false,
@@ -1689,7 +1694,8 @@ namespace Grayjay.ClientServer.RemoteBrowser
                 }
             }
             catch { }
-            for (int i = 0; i < 6 && _profileDir != null; i++)
+            // A remembered sign-in profile stays (like DeleteProfileDirAsync).
+            for (int i = 0; i < 6 && _profileDir != null && !_persistentProfile; i++)
             {
                 try
                 {

@@ -81,20 +81,26 @@ namespace Grayjay.ClientServer.Web
             }
         }
 
+        private readonly object _saveLock = new object();
         private void Save()
         {
-            List<Device> devices;
-            lock (_lock)
-                devices = _devicesByHash.Values.ToList();
-            try
+            // One at a time, list included: overlapping saves could leave an older list behind (a removed device back, or
+            // one just paired gone after a restart).
+            lock (_saveLock)
             {
-                var tmp = _storePath + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(devices, new JsonSerializerOptions() { WriteIndented = true }));
-                File.Move(tmp, _storePath, true);
-            }
-            catch (Exception e)
-            {
-                Logger.e(nameof(WebAuth), "Failed to save paired devices.", e);
+                try
+                {
+                    string json;
+                    lock (_lock)
+                        json = JsonSerializer.Serialize(_devicesByHash.Values.ToList(), new JsonSerializerOptions() { WriteIndented = true });
+                    var tmp = _storePath + ".tmp";
+                    File.WriteAllText(tmp, json);
+                    File.Move(tmp, _storePath, true);
+                }
+                catch (Exception e)
+                {
+                    Logger.e(nameof(WebAuth), "Failed to save paired devices.", e);
+                }
             }
         }
 
@@ -151,6 +157,10 @@ namespace Grayjay.ClientServer.Web
                 return _devicesByHash.Values.OrderByDescending(x => x.LastSeen).ToList();
         }
 
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, CancellationTokenSource> _revoked = new();
+        /// <summary>Cancelled when the device is removed, so its open connections (/ws, a sign-in window) end too.</summary>
+        public CancellationToken RevokedToken(string deviceId) => _revoked.GetOrAdd(deviceId, _ => new CancellationTokenSource()).Token;
+
         public bool RemoveDevice(string id)
         {
             bool removed;
@@ -160,7 +170,11 @@ namespace Grayjay.ClientServer.Web
                 removed = hash != null && _devicesByHash.Remove(hash);
             }
             if (removed)
+            {
                 Save();
+                if (_revoked.TryRemove(id, out var open))
+                    open.Cancel();
+            }
             return removed;
         }
         #endregion
@@ -200,13 +214,17 @@ namespace Grayjay.ClientServer.Web
         #endregion
 
         #region Rate limiting
-        private bool IsRateLimited(string key)
+        // All visitors together. Much higher than the limit per visitor, or anyone could keep everybody else from pairing
+        // by sending a few wrong codes. (Guessing stays hopeless: 32^8 codes that last 10 minutes.)
+        private const int GlobalPairLimit = 500;
+        private const int GlobalPasswordLimit = 100;
+        private bool IsRateLimited(string key, int limit = 10)
         {
             var list = _failures.GetOrAdd(key, _ => new List<DateTime>());
             lock (list)
             {
                 list.RemoveAll(x => x < DateTime.UtcNow - TimeSpan.FromMinutes(5));
-                return list.Count >= 10;
+                return list.Count >= limit;
             }
         }
         private void RecordFailure(string key)
@@ -287,13 +305,13 @@ namespace Grayjay.ClientServer.Web
             app.MapPost("/auth/Pair", async (HttpContext ctx) =>
             {
                 var key = ClientKey(ctx);
-                if (IsRateLimited(key) || IsRateLimited("global"))
+                if (IsRateLimited(key) || IsRateLimited("global-pair", GlobalPairLimit))
                     return Results.Json(new { error = "Too many attempts, try again in a few minutes." }, statusCode: 429);
                 var req = await ctx.Request.ReadFromJsonAsync<PairRequest>();
                 if (!RedeemPairingCode(req?.Code))
                 {
                     RecordFailure(key);
-                    RecordFailure("global");
+                    RecordFailure("global-pair");
                     return Results.Json(new { error = "That pairing code is invalid or expired." }, statusCode: 401);
                 }
                 var (device, token) = CreateDevice(req?.Name, ctx.Request.Headers.UserAgent.FirstOrDefault(), "pairing");
@@ -306,13 +324,13 @@ namespace Grayjay.ClientServer.Web
                 if (!PasswordEnabled)
                     return Results.Json(new { error = "Password login is disabled on this server. Pair this device instead." }, statusCode: 400);
                 var key = ClientKey(ctx);
-                if (IsRateLimited(key) || IsRateLimited("global"))
+                if (IsRateLimited(key) || IsRateLimited("global-password", GlobalPasswordLimit))
                     return Results.Json(new { error = "Too many attempts, try again in a few minutes." }, statusCode: 429);
                 var req = await ctx.Request.ReadFromJsonAsync<LoginRequest>();
                 if (req?.Password == null || !FixedTimeEquals(req.Password, _options.Password!))
                 {
                     RecordFailure(key);
-                    RecordFailure("global");
+                    RecordFailure("global-password");
                     return Results.Json(new { error = "Wrong password." }, statusCode: 401);
                 }
                 var (device, token) = CreateDevice(req.Name, ctx.Request.Headers.UserAgent.FirstOrDefault(), "password");
@@ -497,12 +515,15 @@ namespace Grayjay.ClientServer.Web
 
         public async Task InvokeAsync(HttpContext context)
         {
-            // Cross-site WebSocket hijacking guard: the Origin of an upgrade must match the Host.
-            if (context.WebSockets.IsWebSocketRequest)
+            // Cross-site WebSocket hijacking guard: the Origin of an upgrade must match the Host (or the one a reverse proxy
+            // passes on, which a page can't set). UseWebSockets has to run before this, or it never sees a WebSocket.
+            var isWebSocket = context.WebSockets.IsWebSocketRequest;
+            if (isWebSocket)
             {
                 var origin = context.Request.Headers.Origin.FirstOrDefault();
                 if (!string.IsNullOrEmpty(origin) && (!Uri.TryCreate(origin, UriKind.Absolute, out var originUri)
-                    || !string.Equals(originUri.Authority, context.Request.Host.Value, StringComparison.OrdinalIgnoreCase)))
+                    || (!string.Equals(originUri.Authority, context.Request.Host.Value, StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(originUri.Authority, context.Request.Headers["X-Forwarded-Host"].FirstOrDefault(), StringComparison.OrdinalIgnoreCase))))
                 {
                     context.Response.StatusCode = 403;
                     return;
@@ -520,6 +541,12 @@ namespace Grayjay.ClientServer.Web
                     return;
                 }
                 context.Items["gj_device"] = device;
+                if (isWebSocket)
+                {
+                    using var revoked = _auth.RevokedToken(device.Id).Register(context.Abort);
+                    await _next(context);
+                    return;
+                }
             }
 
             await _next(context);

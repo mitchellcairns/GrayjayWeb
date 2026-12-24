@@ -53,6 +53,7 @@ namespace Grayjay.Web.Host
                 app.MapPost("/RemoteBrowser/ForgetAccounts", () => Results.Json(new { removed = RemoteBrowserManager.ForgetPersistentProfiles() }));
             };
 
+            GrayjayServer.WebModeHost = true;
             Logger.i(nameof(Program), "StateApp.Startup");
             await StateApp.Startup();
 
@@ -64,6 +65,21 @@ namespace Grayjay.Web.Host
             using var cts = new CancellationTokenSource();
             Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
             AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { cts.Cancel(); } catch { } };
+
+            // Browsers don't say when a tab or the installed app is gone for good, so their state (lists, the loaded video and
+            // its plugin objects, live chat) piled up for as long as the server ran. Forget windows unused for two days.
+            _ = Task.Run(async () =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    try { await Task.Delay(TimeSpan.FromHours(1), cts.Token); } catch (OperationCanceledException) { return; }
+                    foreach (var state in StateWindow.GetAllStates().Where(s => DateTime.Now - s.LastAccess > TimeSpan.FromDays(2)))
+                    {
+                        try { StateWindow.RemoveState(state.WindowID); }
+                        catch (Exception ex) { Logger.w(nameof(Program), "Failed to clean up an old window: " + ex.Message); }
+                    }
+                }
+            });
 
             var runTask = Task.Run(async () =>
             {
@@ -196,6 +212,12 @@ namespace Grayjay.Web.Host
             return secret;
         }
 
+        // Never fall back to every interface when the address is wrong: that could put the server on the network unnoticed.
+        private static IPAddress ParseBind(string value)
+            => value.Trim().Equals("localhost", StringComparison.OrdinalIgnoreCase) ? IPAddress.Loopback
+                : IPAddress.TryParse(value.Trim(), out var address) ? address
+                : throw new ArgumentException($"'{value}' isn't an IP address to listen on (use e.g. 127.0.0.1 or 0.0.0.0)");
+
         private static WebHostOptions ParseOptions(string[] args, out string dataDir, out bool showHelp, out string? logFile)
         {
             string? env(string name) => Environment.GetEnvironmentVariable(name) is string v && v.Length > 0 ? v : null;
@@ -207,7 +229,7 @@ namespace Grayjay.Web.Host
             showHelp = false;
 
             if (env("GRAYJAY_PORT") is string p && int.TryParse(p, out var port)) opts.Port = port;
-            if (env("GRAYJAY_BIND") is string b && IPAddress.TryParse(b, out var bind)) opts.ListenAddress = bind;
+            if (env("GRAYJAY_BIND") is string b) opts.ListenAddress = ParseBind(b);
             opts.Password = env("GRAYJAY_PASSWORD");
             opts.LocalSecret = env("GRAYJAY_LOCAL_SECRET");
             opts.DisableAuth = env("GRAYJAY_NO_AUTH") == "1";
@@ -221,7 +243,7 @@ namespace Grayjay.Web.Host
                 switch (args[i])
                 {
                     case "--port": opts.Port = int.Parse(next()); break;
-                    case "--bind": opts.ListenAddress = IPAddress.Parse(next()); break;
+                    case "--bind": opts.ListenAddress = ParseBind(next()); break;
                     case "--data-dir": dataDir = next(); break;
                     case "--app-root": opts.AppRoot = next(); break;
                     case "--password": opts.Password = next(); break;

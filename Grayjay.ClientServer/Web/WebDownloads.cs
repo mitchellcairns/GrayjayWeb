@@ -209,6 +209,7 @@ namespace Grayjay.ClientServer.Web
             {
                 DeleteOfflineFile(local);
                 StateDownloads.RemoveDownloaded(local);
+                // Being joined right now: that notices the download is gone when it finishes (OfflineFile).
             }
         }
 
@@ -274,6 +275,12 @@ namespace Grayjay.ClientServer.Web
                     try { File.Delete(temp); } catch { }
                     throw new InvalidOperationException($"Couldn't join the video and audio (FFmpeg exited with code {code}).");
                 }
+                // Removed in the meantime: don't leave a file behind that a later download would mistake for its own.
+                if (StateDownloads.GetDownloadedVideo(l.Url!) == null)
+                {
+                    try { File.Delete(temp); } catch { }
+                    throw new FileNotFoundException("This download was removed");
+                }
                 File.Move(temp, output, true);
                 Logger.i(nameof(WebDownloads), $"Joined [{l.Name}] into {Path.GetFileName(output)} ({new FileInfo(output).Length / 1_000_000} MB, {sw.ElapsedMilliseconds}ms)");
                 return (output, MimeFor(output, false));
@@ -331,7 +338,8 @@ namespace Grayjay.ClientServer.Web
                             try { await Task.Delay(3000 * retries, ct); } catch (OperationCanceledException) { break; }
                             if (Downloading(url)?.State == DownloadState.ERROR)
                             {
-                                try { Start(url, d.VideoSource?.Height ?? (int)Math.Sqrt((d.TargetPixelCount ?? 1280 * 720) * 9 / 16.0)); }
+                                // (Neither a video source nor a size: it was audio only, which is height 0.)
+                                try { Start(url, d.VideoSource?.Height ?? (int)Math.Sqrt((d.TargetPixelCount ?? 0) * 9 / 16.0)); }
                                 catch (Exception e) { return Results.Problem(e.Message, statusCode: 502); }
                             }
                             continue;
