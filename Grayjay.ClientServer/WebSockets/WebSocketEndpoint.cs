@@ -66,11 +66,14 @@ namespace Grayjay.ClientServer.WebSockets
             };
 
             byte[] toSend = obj.ToPacket();
-            foreach (WebSocketClient client in clients)
+            // [GrayjayWeb] To everyone at once, and giving up on a client that doesn't take it: one after the other, a phone
+            // that fell asleep held up the message for all the others.
+            await Task.WhenAll(clients.Select(async client =>
             {
                 try
                 {
-                    await client.SendRaw(toSend);
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    await client.SendRaw(toSend, timeout.Token);
                 }
                 catch(Exception ex)
                 {
@@ -80,7 +83,7 @@ namespace Grayjay.ClientServer.WebSockets
                         _clients.Remove(client.ID);
                     }
                 }
-            }
+            }));
         }
 
 
@@ -151,9 +154,9 @@ namespace Grayjay.ClientServer.WebSockets
         {
             await SendRaw(packet.ToPacket());
         }
-        public async Task SendRaw(byte[] bytes)
+        public async Task SendRaw(byte[] bytes, CancellationToken cancellationToken = default)
         {
-            await Socket.SendAsync(bytes, WebSocketMessageType.Text, true, CancellationToken.None);
+            await Socket.SendAsync(bytes, WebSocketMessageType.Text, true, cancellationToken);
         }
 
         public void Dispose()

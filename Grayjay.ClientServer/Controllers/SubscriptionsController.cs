@@ -155,6 +155,18 @@ namespace Grayjay.ClientServer.Controllers
                 return StateHistory.AddVideoMetadata((PlatformVideo)y);
             });
         }
+        /// <summary>
+        /// [GrayjayWeb] Like SubscriptionsLoad (answers once the feed is there, so it doesn't depend on a push that a sleeping
+        /// phone misses). maxAge (seconds): fetch new videos first if that was last done longer ago; 0 = only when asked.
+        /// </summary>
+        [HttpGet]
+        public async Task<PagerResult<PlatformContent>> SubscriptionsFeed(bool updated, int maxAge = 0)
+        {
+            var state = this.State().SubscriptionsState;
+            var subs = await StateSubscriptions.GetGlobalSubscriptionFeed(updated || StateSubscriptions.GetGlobalFeed().IsOlderThan(maxAge));
+            state.SubscriptionPager = subs;
+            return subs.AsPagerResult(y => y is PlatformVideo ? StateHistory.AddVideoMetadata((PlatformVideo)y) : y);
+        }
         [HttpGet]
         public PagerResult<PlatformVideo> SubscriptionsNextPage()
         {
@@ -218,9 +230,10 @@ namespace Grayjay.ClientServer.Controllers
 
 
         [HttpGet]
-        public async Task<PagerResult<PlatformVideo>> SubscriptionGroupLoad(string id, bool updated)
+        public async Task<PagerResult<PlatformVideo>> SubscriptionGroupLoad(string id, bool updated, int maxAge = 0 /* [GrayjayWeb] see SubscriptionsFeed */)
         {
             var state = this.State().SubscriptionsState;
+            updated = updated || StateSubscriptions.GetFeed(id, true)?.IsOlderThan(maxAge) == true; // [GrayjayWeb]
             var subs = await StateSubscriptions.GetSubscriptionFeed(id, updated);
             lock (state.SubscriptionGroupPagers)
             {

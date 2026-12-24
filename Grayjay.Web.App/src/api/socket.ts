@@ -22,22 +22,25 @@ function url() {
 }
 
 function connect() {
-  socket = new WebSocket(url());
-  socket.addEventListener("open", () => {
+  const ws = socket = new WebSocket(url());
+  ws.addEventListener("open", () => {
+    if (ws !== socket) return;
     retry = 0;
     setConnected(true);
     for (const p of pending) socket?.send(p);
     pending = [];
     handlers.get(OPEN)?.forEach((h) => h({ type: OPEN, payload: null }));
   });
-  socket.addEventListener("message", (ev) => {
+  ws.addEventListener("message", (ev) => {
+    if (ws !== socket) return;
     let packet: Packet;
     try { packet = JSON.parse(ev.data); } catch { return; }
     handlers.get(packet.type)?.forEach((h) => {
       try { h(packet); } catch (e) { console.error("socket handler", packet.type, e); }
     });
   });
-  socket.addEventListener("close", () => {
+  ws.addEventListener("close", () => {
+    if (ws !== socket) return; // replaced after waking up
     setConnected(false);
     socket = null;
     const delay = Math.min(15000, 500 * 2 ** retry++);
@@ -55,10 +58,26 @@ function waitVisible() {
   document.addEventListener("visibilitychange", onVis);
 }
 
+/**
+ * A phone cuts the connection of an app in the background without telling it: the socket still says it's open, but nothing
+ * arrives any more (so Home stayed on its grey placeholders until you refreshed). Start a new one when coming back.
+ */
+function renewAfterSleep() {
+  let hiddenAt = 0;
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") { hiddenAt = Date.now(); return; }
+    if (!hiddenAt || Date.now() - hiddenAt < 15_000 || !socket) return;
+    const old = socket;
+    connect();
+    old.close();
+  });
+}
+
 export function startSocket() {
   if (started) return;
   started = true;
   connect();
+  renewAfterSleep();
 }
 
 export function on<T = any>(type: string, handler: (packet: Packet<T>) => void): () => void {

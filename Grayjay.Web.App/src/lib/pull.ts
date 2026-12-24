@@ -43,10 +43,14 @@ export function usePullToRefresh(refresh: () => Promise<unknown> | void) {
     addEventListener("touchstart", onStart, { passive: true });
     addEventListener("touchmove", onMove, { passive: true });
     addEventListener("touchend", onEnd);
+    // The system took the touch over (a call, a gesture): not a pull, and the indicator mustn't stay behind.
+    const onCancel = () => { if (!pulling) return; pulling = false; indicator.style.transform = ""; indicator.style.opacity = ""; };
+    addEventListener("touchcancel", onCancel);
     onCleanup(() => {
       removeEventListener("touchstart", onStart);
       removeEventListener("touchmove", onMove);
       removeEventListener("touchend", onEnd);
+      removeEventListener("touchcancel", onCancel);
       indicator.remove();
     });
   });

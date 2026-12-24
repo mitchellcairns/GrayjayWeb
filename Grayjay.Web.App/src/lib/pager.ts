@@ -27,6 +27,8 @@ export interface Pager<T> {
   updated: () => boolean;
   next: () => Promise<void>;
   reload: () => Promise<void>;
+  /** Loads the first page again (with `fetch`), leaving what's shown in place until it's here. False if that failed. */
+  refresh: (fetch?: () => Promise<PagerResult<T>>) => Promise<boolean>;
 }
 
 export function createPager<T>(
@@ -83,6 +85,16 @@ export function createPager<T>(
     }, tries < 5 ? 1500 : 3000);
   };
 
+  const showFirstPage = (result: PagerResult<T>, gen: number) => {
+    const results = keep(result.results ?? []);
+    pagerId = result.pagerID;
+    firstPageSize = results.length;
+    setItems(results);
+    const early = pagerId ? recentUpdates.get(pagerId) : undefined;
+    if (early) applyUpdate(early.payload); // the update beat the reply
+    else if (results.some(isLoadingPlaceholder)) pollWhileLoading(gen, pagerId);
+  };
+
   async function run(fn: () => Promise<PagerResult<T>>, replace: boolean) {
     const gen = generation;
     setLoading(true);
@@ -91,17 +103,8 @@ export function createPager<T>(
       const result = await fn();
       if (gen !== generation) return;
       if (result.exception) console.warn("pager exception", result.exception);
-      const results = keep(result.results ?? []);
-      if (replace) {
-        pagerId = result.pagerID;
-        firstPageSize = results.length;
-        setItems(results);
-        const early = pagerId ? recentUpdates.get(pagerId) : undefined;
-        if (early) applyUpdate(early.payload); // the update beat the reply
-        else if (results.some(isLoadingPlaceholder)) pollWhileLoading(gen, pagerId);
-      } else {
-        setItems((cur) => [...cur, ...results]);
-      }
+      if (replace) showFirstPage(result, gen);
+      else setItems((cur) => [...cur, ...keep(result.results ?? [])]);
       setHasMore(!!result.hasMore);
       setLoaded(true);
     } catch (e: any) {
@@ -128,6 +131,25 @@ export function createPager<T>(
       // Skip the eager second page while the first is still lazy placeholders (it would only add more placeholders).
       const allPlaceholders = items().length > 0 && items().every((x: any) => x?.contentType === PLACEHOLDER);
       if (opts.eagerSecondPage && hasMore() && !error() && !allPlaceholders) await pager.next();
+    },
+    async refresh(fetch = load) {
+      const gen = ++generation;
+      setLoading(true); // also holds paging: the next page would already be the new feed's
+      try {
+        const result = await fetch();
+        if (gen !== generation) return true; // something newer took over
+        setError(null);
+        showFirstPage(result, gen);
+        setHasMore(!!result.hasMore);
+        setLoaded(true);
+        return true;
+      } catch (e: any) {
+        if (gen !== generation) return true;
+        if (!loaded()) { setError(e); setHasMore(false); }
+        return false;
+      } finally {
+        if (gen === generation) setLoading(false);
+      }
     },
   };
   return pager;

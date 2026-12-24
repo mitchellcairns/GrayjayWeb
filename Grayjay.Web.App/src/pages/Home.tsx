@@ -1,21 +1,30 @@
 import { Show, createEffect, on } from "solid-js";
 import { A } from "@solidjs/router";
 import { home } from "../api";
+import { askAgain } from "../lib/askAgain";
 import { createPager } from "../lib/pager";
 import Feed from "../components/Feed";
 import SourceChips, { createSourceFilter } from "../components/SourceFilter";
 import Icon from "../components/Icon";
+import { toast } from "../components/Toasts";
 import PageHeader from "../shell/PageHeader";
 import { usePullToRefresh } from "../lib/pull";
 
 export default function Home() {
   const filter = createSourceFilter("home");
   const enabled = filter.enabled;
-  const pager = createPager(() => home.loadLazy(filter.selected()), home.next, { eagerSecondPage: true, current: home.current });
+  const pager = createPager(
+    () => askAgain([6000, 12000, 30000], undefined, (signal) => home.loadLazy(filter.selected(), signal), true),
+    home.next,
+    { eagerSecondPage: true, current: () => askAgain([5000], undefined, (signal) => home.current(signal)) },
+  );
 
   // Load once the enabled sources are known (so a remembered source filter applies), and again when they or the filter change.
   createEffect(on(() => [enabled.state === "ready", filter.selected()] as const, ([ready]) => { if (ready) pager.reload(); }));
-  usePullToRefresh(() => pager.reload());
+  usePullToRefresh(async () => {
+    await pager.reload();
+    if (pager.error()) toast(`Couldn't refresh: ${pager.error()!.message}`, "error");
+  });
 
   return (
     <>

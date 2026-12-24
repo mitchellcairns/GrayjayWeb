@@ -1,7 +1,8 @@
 import { For, Show, createMemo, createResource, createSignal, onCleanup, onMount } from "solid-js";
 import { A } from "@solidjs/router";
-import { Content, ContentType, subscriptions } from "../api";
+import { Content, subscriptions } from "../api";
 import { on } from "../api/socket";
+import { askAgain } from "../lib/askAgain";
 import { Pager, createPager } from "../lib/pager";
 import { toDate } from "../lib/format";
 import { usePullToRefresh } from "../lib/pull";
@@ -12,10 +13,12 @@ import Sheet from "../components/Sheet";
 import { Avatar } from "../components/ContentCard";
 import GroupManager from "../components/GroupManager";
 import SourceChips, { createSourceFilter } from "../components/SourceFilter";
+import { toast } from "../components/Toasts";
 import PageHeader from "../shell/PageHeader";
 import "./Subscriptions.css";
 
-const isReal = (x: Content) => x.contentType !== ContentType.PLACEHOLDER;
+/** Opening the page fetches new videos by itself if that hasn't happened for this long (seconds). */
+const STALE = 15 * 60;
 
 export default function Subscriptions() {
   const [groups, { refetch: refetchGroups }] = createResource(() => subscriptions.groups().catch(() => []));
@@ -33,11 +36,16 @@ export default function Subscriptions() {
 
   // Like the desktop app: show the cached feed instantly, and switch to the live feed once the server has refreshed it.
   const cache = createPager(subscriptions.cacheLoad, subscriptions.cacheNext);
+  // The server answers when the new feed is there. (It used to answer at once and push the feed afterwards; the app then
+  // asked for the feed again and got the old one, so new videos only showed after pulling down a second time. And a push
+  // never reaches a phone whose connection died while it was asleep.)
+  const fetchFeed = (updated: boolean) => askAgain([15000, 30000, 60000], undefined,
+    (signal) => subscriptions.feed({ group: group(), updated, maxAge: STALE }, signal), true);
   const live = createPager(
-    () => (group() ? subscriptions.groupLoad(group()!, false) : subscriptions.loadLazy(false)),
+    () => fetchFeed(false),
     () => (group() ? subscriptions.groupNext(group()!) : subscriptions.next()),
   );
-  const liveReady = () => group() !== null || live.updated() || (live.loaded() && live.items().some(isReal));
+  const liveReady = () => group() !== null || live.loaded();
   // "Live": channels streaming right now. Uses the refreshed feed only (the cache can still say "live" for a stream
   // that has ended). Live items sit near the top (YouTube dates them now, Twitch by when the stream started), so stop
   // paging once the feed is two days old.
@@ -49,7 +57,7 @@ export default function Subscriptions() {
     }
     return false;
   };
-  // Also hold paging until the refreshed feed has arrived (before that it's a page of dateless placeholders).
+  // Also hold paging until the refreshed feed has arrived.
   const liveDone = () => !liveReady() || twoDaysOld(live.items());
   const liveFeed: Pager<Content> = {
     ...live,
@@ -59,14 +67,14 @@ export default function Subscriptions() {
   const pager = createMemo(() => (liveOnly() ? liveFeed : liveReady() ? live : cache));
   const match = (c: Content) => filter.matches(c) && (!liveOnly() || !!c.isLive);
 
-  const refresh = (updated = false) => {
+  const load = () => {
     if (!group()) cache.reload();
-    if (updated) {
-      (group() ? subscriptions.groupLoad(group()!, true) : subscriptions.loadLazy(true)).then(() => live.reload()).catch(() => live.reload());
-    } else live.reload();
+    live.reload();
   };
-  onMount(() => refresh());
-  usePullToRefresh(() => refresh(true));
+  onMount(load);
+  usePullToRefresh(async () => {
+    if (!(await live.refresh(() => fetchFeed(true)))) toast("Couldn't refresh your subscriptions. Pull down to try again.", "error");
+  });
 
   const offs = [
     on("SubscriptionsChanged", () => { refetchSubs(); }),
@@ -79,7 +87,7 @@ export default function Subscriptions() {
   ];
   onCleanup(() => offs.forEach((o) => o()));
 
-  const pick = (id: string | null) => { setGroup(id); setProgress(null); refresh(); };
+  const pick = (id: string | null) => { setGroup(id); setProgress(null); load(); };
   const sortedGroups = () => [...(groups() ?? [])].sort((a, b) => a.priority - b.priority);
 
   return (

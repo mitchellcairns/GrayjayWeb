@@ -202,15 +202,23 @@ namespace Grayjay.Desktop.POC.Port.States
                         onProgress?.Invoke(progress, total);
                     });
                     feed.SetExceptions(exceptions);
-                    feed.SetFeed(subsPager);
+                    // [GrayjayWeb] Both at once: a refresh asked for in between was told "already updating" and never got an answer.
+                    lock (feed.LockObject)
+                    {
+                        feed.SetFeed(subsPager);
+                        feed.IsGlobalUpdating = false;
+                    }
                 }
                 catch(Exception ex)
                 {
-                    feed.SetFeedException(ex);
+                    lock (feed.LockObject)
+                    {
+                        feed.IsGlobalUpdating = false;
+                        feed.SetFeedException(ex);
+                    }
                 }
                 finally
                 {
-                    feed.IsGlobalUpdating = false;
                     Logger.w(nameof(StateSubscriptions), "Finished Subscriptions update");
                 }
             });
@@ -575,6 +583,9 @@ namespace Grayjay.Desktop.POC.Port.States
             public event Action<Exception?> OnUpdatedOnce;
             public event Action<List<Exception>> OnException;
 
+            /// <summary>[GrayjayWeb] Whether the last update was more than this many seconds ago (0: never too old).</summary>
+            public bool IsOlderThan(int seconds) => seconds > 0 && Feed != null && DateTime.Now - LastUpdate > TimeSpan.FromSeconds(seconds);
+
             public ChannelFeed(SubscriptionGroup group = null)
             {
                 Group = group;
@@ -598,8 +609,7 @@ namespace Grayjay.Desktop.POC.Port.States
                 lock (LockObject)
                 {
                     OnUpdatedOnce?.Invoke(ex);
-                    foreach (var ev in OnUpdatedOnce?.GetInvocationList())
-                        OnUpdatedOnce -= (Action<Exception?>)ev;
+                    OnUpdatedOnce = null; // [GrayjayWeb] (threw when nobody was waiting)
                 }
             }
 

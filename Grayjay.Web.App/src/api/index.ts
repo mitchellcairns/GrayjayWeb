@@ -97,14 +97,19 @@ export const auth = {
 // ---------- Feeds ----------
 export const home = {
   /** pluginId: only that source's home feed ([GrayjayWeb] source filter). */
-  loadLazy: (pluginId?: string | null) => get<PagerResult<Content>>(`/home/HomeLoadLazy?initialPageSize=24${pluginId ? `&pluginId=${q(pluginId)}` : ""}`),
+  loadLazy: (pluginId?: string | null, signal?: AbortSignal) => get<PagerResult<Content>>(`/home/HomeLoadLazy?initialPageSize=24${pluginId ? `&pluginId=${q(pluginId)}` : ""}`, signal),
   next: () => get<PagerResult<Content>>("/home/HomeNextPage"),
-  current: () => get<PagerResult<Content>>("/home/HomeCurrent"),
+  current: (signal?: AbortSignal) => get<PagerResult<Content>>("/home/HomeCurrent", signal),
 };
 
 export const subscriptions = {
   list: () => get<Subscription[]>("/subscriptions/Subscriptions"),
-  loadLazy: (updated = false) => get<PagerResult<Content>>(`/subscriptions/SubscriptionsLoadLazy?updated=${updated}`),
+  /**
+   * The feed itself: answers once it's there. `updated`: fetch new videos first (a refresh). `maxAge` (seconds): do that
+   * only if the last time was longer ago. An update that's already running is waited for, not started twice.
+   */
+  feed: (o: { group?: string | null; updated?: boolean; maxAge?: number }, signal?: AbortSignal) =>
+    get<PagerResult<Content>>(`/subscriptions/${o.group ? `SubscriptionGroupLoad?id=${q(o.group)}&` : "SubscriptionsFeed?"}updated=${!!o.updated}&maxAge=${o.maxAge ?? 0}`, signal),
   /** Cached feed from the local database: instant, shown while the live feed refreshes. */
   cacheLoad: () => get<PagerResult<Content>>("/subscriptions/SubscriptionsCacheLoad"),
   cacheNext: () => get<PagerResult<Content>>("/subscriptions/SubscriptionsCacheNextPage"),
@@ -112,7 +117,6 @@ export const subscriptions = {
   groupDelete: (id: string) => get(`/subscriptions/SubscriptionGroupDelete?id=${q(id)}`),
   next: () => get<PagerResult<Content>>("/subscriptions/SubscriptionsNextPage"),
   groups: () => get<SubscriptionGroup[]>("/subscriptions/SubscriptionGroups"),
-  groupLoad: (id: string, updated = false) => get<PagerResult<Content>>(`/subscriptions/SubscriptionGroupLoad?id=${q(id)}&updated=${updated}`),
   groupNext: (id: string) => get<PagerResult<Content>>(`/subscriptions/SubscriptionGroupNextPage?id=${q(id)}`),
   isSubscribed: (url: string) => get<boolean>(`/subscriptions/IsSubscribed?url=${q(url)}`),
   subscribe: (url: string) => get(`/subscriptions/Subscribe?url=${q(url)}`),

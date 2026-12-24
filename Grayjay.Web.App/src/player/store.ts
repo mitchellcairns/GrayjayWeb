@@ -3,6 +3,7 @@ import { batch, createRoot, createSignal } from "solid-js";
 import { Content, DetailsOptions, SourceDescriptor, VideoDetails, details, history as historyApi } from "../api";
 import { ApiError } from "../api/client";
 import { pickVideoIndex, sameAudioIndex, sameSubtitleIndex, sameVideoIndex, targetHeight } from "../lib/quality";
+import { askAgain } from "../lib/askAgain";
 import { stored } from "../lib/stored";
 import { queue } from "./queue";
 import { offline } from "../lib/offline";
@@ -98,24 +99,6 @@ const isConnectionError = (e: any) => e instanceof ApiError
  */
 const LOAD_TIMEOUTS = [10000, 15000, 60000];
 const SOURCE_TIMEOUTS = [6000, 12000, 30000];
-async function askAgain<T>(timeouts: number[], outer: AbortSignal | undefined, ask: (signal: AbortSignal) => Promise<T>): Promise<T> {
-  for (let i = 0; ; i++) {
-    const abort = new AbortController();
-    const stop = () => abort.abort();
-    outer?.addEventListener("abort", stop);
-    if (outer?.aborted) stop();
-    let stuck = false;
-    const timer = setTimeout(() => { stuck = true; stop(); }, timeouts[i]);
-    try {
-      return await ask(abort.signal);
-    } catch (e) {
-      if (!stuck || outer?.aborted || i >= timeouts.length - 1) throw e;
-    } finally {
-      clearTimeout(timer);
-      outer?.removeEventListener("abort", stop);
-    }
-  }
-}
 /** Worth one more try by itself: another load got in between, or the source hiccuped (as opposed to "not available"). */
 const isPassingError = (e: any) => e instanceof ApiError && (e.status === 409 || (e.status === 550 && e.title === "Video could not load"));
 
