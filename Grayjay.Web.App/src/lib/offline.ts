@@ -42,6 +42,8 @@ export interface OfflineItem {
   hasThumb: boolean;
   /** Where you stopped (seconds), kept here too so resuming works offline. */
   position?: number;
+  /** The server doesn't know that position yet (watched with no connection). */
+  unsaved?: boolean;
 }
 
 export type JobPhase = "server" | "device";
@@ -140,6 +142,15 @@ async function backgroundFetcher(): Promise<any | null> {
   } catch { return null; }
 }
 
+/** What the browser would do now: go ahead ("granted"), ask the user ("prompt") or refuse ("denied"). */
+async function permission(name: string): Promise<PermissionState | undefined> {
+  try { return (await navigator.permissions.query({ name: name as PermissionName })).state; } catch { return undefined; }
+}
+/** Browsers that ask the user before keeping an app's storage; the others decide by themselves. */
+const asksForStorage = /Firefox\//.test(navigator.userAgent);
+
+export type PermissionKind = "background" | "storage";
+
 /** No answer, or the tunnel/proxy answering for a server that's restarting. */
 const isConnectionProblem = (e: any) => e instanceof TypeError || (e instanceof ApiError && e.status >= 500 && e.status !== 550);
 
@@ -147,6 +158,35 @@ function createOffline() {
   const [items, setItems] = createSignal<OfflineItem[]>([]);
   const [loaded, setLoaded] = createSignal(false);
   const [jobs, setJobs] = createSignal<Job[]>([]);
+
+  // [GrayjayWeb] The browser may put up a permission question of its own (Chrome: "download multiple files", when a
+  // download starts with no tap just before it). It disappears at the next tap, and missing it turns background
+  // downloads off for a while. So it never comes out of the blue: the app says what's coming first (see
+  // PermissionSheet), and the browser's question follows the tap on Continue.
+  const [permissionAsk, setPermissionAsk] = createSignal<PermissionKind | null>(null);
+  let asking: Promise<boolean> | null = null, answer: ((ok: boolean) => void) | null = null, agreedAt = 0;
+  function explainFirst(kind: PermissionKind): Promise<boolean> {
+    if (Date.now() - agreedAt < 60000) return Promise.resolve(true); // several downloads: explained once
+    asking ??= new Promise<boolean>((resolve) => { answer = resolve; setPermissionAsk(kind); }).finally(() => { asking = null; });
+    return asking;
+  }
+  function answerPermission(ok: boolean) {
+    if (ok) agreedAt = Date.now();
+    setPermissionAsk(null);
+    answer?.(ok);
+    answer = null;
+  }
+  /** May this download go to the browser's own downloader? `auto`: picked up by the app, nobody asked for it just now. */
+  async function mayUseBackground(auto: boolean): Promise<boolean> {
+    const state = await permission("background-fetch");
+    if (state === "granted" || state === undefined) return true;
+    if (state === "denied" || auto) return false;
+    return explainFirst("background");
+  }
+  async function keepStorage(auto: boolean) {
+    if (asksForStorage && (await permission("persistent-storage")) === "prompt" && (auto || !(await explainFirst("storage")))) return;
+    await navigator.storage?.persist?.();
+  }
   const running = new Set<string>();
   const wake = new Map<string, () => void>();
 
@@ -307,7 +347,7 @@ function createOffline() {
     }
   }
 
-  async function run(p: Pending) {
+  async function run(p: Pending, auto = false) {
     if (running.has(p.url)) return;
     running.add(p.url);
     let url = p.url;
@@ -325,9 +365,12 @@ function createOffline() {
 
       // The browser's own downloader: carries on with the app closed, then the service worker stores the file.
       const bg = await backgroundFetcher();
-      if (bg) {
+      const already = bg && await bg.get(BG_PREFIX + url).catch(() => undefined);
+      const background = !!bg && (!!already || await mayUseBackground(auto));
+      const stayOpen = background ? "" : " (keep the app open)";
+      if (background) {
         try {
-          if (!(await bg.get(BG_PREFIX + url))) {
+          if (!already && !(await bg.get(BG_PREFIX + url))) {
             await putMeta({ ...meta, background: true });
             await bg.fetch(BG_PREFIX + url, [`/web/downloads/File?url=${q(url)}&wait=1`], {
               title: meta.name, downloadTotal: 0,
@@ -359,7 +402,7 @@ function createOffline() {
         }
         setJob(url, {
           phase: "server", progress: s.progress,
-          detail: s.state === "downloading" ? "Downloading on your server" : s.state === "processing" ? "Finishing on your server" : "Waiting on your server",
+          detail: s.state === "downloading" ? `Downloading on your server${stayOpen}` : s.state === "processing" ? "Finishing on your server" : "Waiting on your server",
         });
         await sleep(url, 1500);
         // One missed answer (screen locked, Wi-Fi to mobile, server restarting) doesn't stop the download.
@@ -373,9 +416,9 @@ function createOffline() {
         const { quota = 0, usage = 0 } = await navigator.storage.estimate();
         if (quota && s.size > quota - usage) throw Object.assign(new Error("Not enough storage space on this device"), { keepServer: true });
       }
-      navigator.storage?.persist?.().catch(() => { });
+      keepStorage(auto).catch(() => { });
 
-      setJob(url, { phase: "device", progress: 0, detail: "Saving to this device" });
+      setJob(url, { phase: "device", progress: 0, detail: `Saving to this device${stayOpen}` });
       const stored = (await getMeta(url).catch(() => undefined)) ?? meta;
       if (!stored.etag) await putMeta(meta).catch(() => { });
       const { blob, mime } = await fetchFile(url, { ...meta, etag: stored.etag }, (rec, tot) => setJob(url, { progress: tot ? rec / tot : 0 }));
@@ -397,10 +440,10 @@ function createOffline() {
 
   let resuming = false;
   /** Downloads this device still wants (run ignores the ones already going). */
-  const resumePending = () => { for (const p of readPending()) if (!byUrl(p.url)) run(p).catch(() => { }); };
+  const resumePending = () => { for (const p of readPending()) if (!byUrl(p.url)) run(p, true).catch(() => { }); };
 
   return {
-    items, loaded, jobs, job,
+    items, loaded, jobs, job, permissionAsk, answerPermission,
     /** The downloaded copy of this video, if there is one. */
     get: byUrl,
     has: (url?: string | null) => !!byUrl(url),
@@ -492,15 +535,16 @@ function createOffline() {
       } catch { return undefined; }
     },
 
-    async setPosition(url: string, seconds: number) {
+    async setPosition(url: string, seconds: number, unsaved: boolean) {
       const it = byUrl(url);
-      if (!it || !isFinite(seconds)) return;
+      const position = Math.floor(seconds);
+      if (!it || !isFinite(seconds) || (it.position === position && !!it.unsaved === unsaved)) return;
       try {
         const d = await db();
         const tx = d.transaction("items", "readwrite");
-        tx.objectStore("items").put({ ...it, position: Math.floor(seconds) });
+        tx.objectStore("items").put({ ...it, position, unsaved });
         await done(tx);
-        setItems((all) => all.map((x) => (x.url === it.url ? { ...x, position: Math.floor(seconds) } : x)));
+        setItems((all) => all.map((x) => (x.url === it.url ? { ...x, position, unsaved } : x)));
       } catch { }
     },
 

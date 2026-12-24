@@ -2,6 +2,9 @@
 .vp video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
 .vp video::cue { background: rgb(0 0 0 / 0.72); color: #fff; font-family: var(--font); font-size: 0.95em; line-height: 1.35; }
 .vp-surface { position: absolute; inset: 0; z-index: 1; }
+/* Over the last video's final picture while the next one loads. */
+.vp-poster { position: absolute; inset: 0; background: #000; pointer-events: none; }
+.vp-poster img { width: 100%; height: 100%; object-fit: contain; }
 .vp:not(.controls-on).fine-pointer { cursor: none; }
 
 .vp-controls {

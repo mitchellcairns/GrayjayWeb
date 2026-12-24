@@ -119,6 +119,17 @@ namespace Grayjay.ClientServer.States
         }
 
 
+        // [GrayjayWeb] Where you left a video that's already in the history.
+        public static bool SavePosition(string url, long position)
+        {
+            var known = GetHistoryIndex(url);
+            var entry = known != null ? _history.Get(known.ID) : null;
+            if (entry?.Object?.Video == null || entry.Object.Video.IsLive)
+                return false;
+            UpdateHistory(entry.Object.Video, entry, position, 0);
+            return true;
+        }
+
         public static List<HistoryVideo> GetRecentHistory(DateTime minDate, int max = 1000)
         {
             var pager = GetHistoryPager();

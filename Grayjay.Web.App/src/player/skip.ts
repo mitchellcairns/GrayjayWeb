@@ -14,15 +14,15 @@ export const skip = createRoot(() => {
   const [restartedFrom, setRestartedFrom] = createSignal<{ url: string; time: number } | null>(null);
   createEffect(on(player.url, (u) => { if (restartedFrom() && restartedFrom()!.url !== u) setRestartedFrom(null); }));
 
-  // Only trust the element's time when it holds the current video (not the previous one while this one loads).
-  const pos = () => { const e = player.videoEl(); return e && isFinite(e.currentTime) && player.mediaUrl() === player.url() ? e.currentTime : 0; };
+  // (While this video loads, that's where it will start: the element still holds the previous one.)
+  const pos = () => player.spot();
   const current = () => (player.video() ?? player.preview()) as Content | null;
-  const seek = (t: number) => { const e = player.videoEl(); if (e) { e.currentTime = t; e.play().catch(() => { }); } };
 
   /** Before moving on to another video: remember this one and where you were in it. */
   function rememberCurrent() {
     const cur = current();
-    if (cur?.url) queue.setPrevious({ ...cur, resumeAt: pos() });
+    // (No position yet: the watch history decides when it plays again.)
+    if (cur?.url) queue.setPrevious({ ...cur, resumeAt: pos() || undefined });
   }
 
   /** Straight back to the video before the last Next, at the time you left it. */
@@ -31,7 +31,7 @@ export const skip = createRoot(() => {
     if (!prev) return;
     const cur = current();
     queue.setPrevious(null);
-    if (cur?.url && cur.url !== prev.url) queue.addNext({ ...cur, resumeAt: pos() });
+    if (cur?.url && cur.url !== prev.url) queue.addNext({ ...cur, resumeAt: pos() || undefined });
     setRestartedFrom(null);
     player.playNow(prev.url, prev, prev.resumeAt);
   }
@@ -42,7 +42,7 @@ export const skip = createRoot(() => {
     const hasPrevious = !!queue.previous() && queue.previous()!.url !== u;
     if (t > RESTART_AFTER_SECONDS || !hasPrevious) {
       if (u && t > 1) setRestartedFrom({ url: u, time: t });
-      seek(0);
+      player.seek(0);
       return;
     }
     backToPreviousVideo();
@@ -53,7 +53,7 @@ export const skip = createRoot(() => {
     const r = restartedFrom();
     if (r && r.url === player.url() && pos() < r.time) {
       setRestartedFrom(null);
-      seek(r.time);
+      player.seek(r.time);
       return;
     }
     setRestartedFrom(null);

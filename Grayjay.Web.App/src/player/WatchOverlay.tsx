@@ -173,7 +173,7 @@ export default function WatchOverlay() {
     } catch { }
   };
 
-  const seekTo = (s: number) => { const el = player.videoEl(); if (el) { el.currentTime = s; el.play().catch(() => { }); } };
+  const seekTo = (s: number) => player.seek(s);
 
   // Queue first, then the top Up next suggestion.
   const nextItem = () => queue.items()[0] ?? shownRecs()[0];
@@ -238,6 +238,7 @@ export default function WatchOverlay() {
             video={v()}
             startAt={player.startAt()}
             poster={bestThumbnail(meta()?.thumbnails, 1280)}
+            duration={meta()?.duration}
             mini={mode() === "mini"}
             loading={player.loading()}
             error={player.error()}

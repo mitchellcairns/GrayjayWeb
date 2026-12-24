@@ -3362,7 +3362,7 @@ namespace Grayjay.ClientServer.Controllers
         public bool HasLiveEnded(string url) => StatePlatform.GetContentDetails(url) is PlatformVideoDetails { IsLive: false };
 
         [HttpGet]
-        public bool WatchProgress(string url, long position, bool startsAtBeginning = false)
+        public bool WatchProgress(string url, long position, bool startsAtBeginning = false, bool leaving = false)
         {
             var state = this.State().DetailsState;
             if (url == null)
@@ -3400,13 +3400,13 @@ namespace Grayjay.ClientServer.Controllers
 
                 var video = state.VideoLoaded;
                 var history = state.VideoHistoryIndex;
-                if(state._lastWatchPositionChange == DateTime.MinValue)
+                if(state._lastWatchPositionChange == DateTime.MinValue && !leaving) // [GrayjayWeb]
                 {
                     state._lastWatchPosition = position;
                     state._lastWatchPositionChange = DateTime.Now;
                     return false;
                 }
-                if (DateTime.Now.Subtract(state._lastWatchPositionChange) > TimeSpan.FromSeconds(1))
+                if (leaving || DateTime.Now.Subtract(state._lastWatchPositionChange) > TimeSpan.FromSeconds(1)) // [GrayjayWeb]
                 {
                     long delta = Math.Max(0, position - state._lastWatchPosition);
                     state._lastWatchPosition = position;
@@ -3422,6 +3422,9 @@ namespace Grayjay.ClientServer.Controllers
                     return true;
                 }
             }
+            // [GrayjayWeb] The last position of a video this window has already moved on from.
+            else if (leaving)
+                return StateHistory.SavePosition(url, position / 1000);
             return false;
         }
 

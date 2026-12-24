@@ -9,13 +9,17 @@ import { watchLater } from "../lib/watchLater";
 import { toastError } from "../components/Toasts";
 import Downloads from "../components/Downloads";
 import { offlineMode } from "../lib/offline";
+import { watched } from "../lib/watched";
 
 export default function Library() {
   const [query, setQuery] = createSignal("");
+  const learn = (fresh: boolean) => (r: any) => { watched.learn((r?.results ?? []).map((h: any) => [h.video?.url, h.position]), fresh); return r; };
   const pager = createPager<any>(
-    () => (query() ? historyApi.search(query()) : historyApi.load()),
-    () => historyApi.next(),
+    () => (query() ? historyApi.search(query()).then(learn(false)) : historyApi.load().then(learn(true))),
+    () => historyApi.next().then(learn(false)),
   );
+  // What you've watched since the list loaded counts too.
+  const progress = (h: any) => (h.video?.duration ? (watched.at(h.video.url) ?? h.position) / h.video.duration : 0);
   onMount(() => { if (!offlineMode()) pager.reload(); });
 
   let t: number | undefined;
@@ -53,7 +57,7 @@ export default function Library() {
           <For each={pager.items()}>
             {(h) => (
               <div>
-                <ContentCard item={h.video} layout="row" progress={h.video?.duration ? h.position / h.video.duration : 0} />
+                <ContentCard item={h.video} layout="row" progress={progress(h)} />
                 <div class="faint" style={{ "font-size": "11px", "margin-top": "4px" }}>Watched {formatAgo(h.date)}</div>
               </div>
             )}

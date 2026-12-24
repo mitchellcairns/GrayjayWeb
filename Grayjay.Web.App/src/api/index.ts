@@ -200,7 +200,9 @@ export const details = {
   sourceProxy: (url: string, videoIndex: number, audioIndex: number, subtitleIndex = -1, tag = "", o: DetailsOptions = {}) =>
     dget<SourceDescriptor>(`/details/SourceProxy?url=${q(url)}&videoIndex=${videoIndex}&audioIndex=${audioIndex}&subtitleIndex=${subtitleIndex}&videoIsLocal=false&audioIsLocal=false&subtitleIsLocal=false&tag=${q(tag)}`, o.signal, o.windowId),
   /** The server takes milliseconds here (and stores, and returns, seconds). */
-  watchProgress: (url: string, seconds: number) => dget(`/details/WatchProgress?url=${q(url)}&position=${Math.floor(seconds * 1000)}`),
+  watchProgress: (url: string, seconds: number, leaving = false) =>
+    // Leaving the video: saved even if the server has moved on to the next one, and sent even if the app is closing.
+    get<boolean>(`/details/WatchProgress?url=${q(url)}&position=${Math.floor(seconds * 1000)}${leaving ? "&leaving=true" : ""}`, undefined, detailsWindow, leaving),
   commentsLoad: () => dget<PagerResult<{ object: any }>>("/details/CommentsLoad"),
   commentsNext: () => dget<PagerResult<{ object: any }>>("/details/CommentsNextPage"),
   repliesLoad: (commentId: string) => dget<PagerResult<{ object: any }>>(`/details/RepliesLoad?commentId=${q(commentId)}`),

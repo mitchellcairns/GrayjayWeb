@@ -176,7 +176,9 @@ location / {
    Downloads don't need the app open: on Chrome/Edge/Brave/Samsung Internet (installed app over HTTPS) the copy to the
    phone is a Background Fetch (`public/bg-fetch-sw.js`), started right away against `/web/downloads/File?wait=1`, which
    the server holds until its download is done. Elsewhere (iPhone, Firefox, plain HTTP) the copy runs while the app is open
-   and continues from the last saved 8 MB piece when it's reopened. Server downloads continue from partial files
+   and continues from the last saved 8 MB piece when it's reopened. Chrome asks to "download multiple files" when a
+   Background Fetch starts without a tap just before it, so the app explains that first (`permission`, `explainFirst` in
+   `src/lib/offline.ts`); never trigger a browser permission question without such an explanation. Server downloads continue from partial files
    (`<file>.partial` markers in the downloads folder) after a dropped connection or a restart.
 
 ## Troubleshooting

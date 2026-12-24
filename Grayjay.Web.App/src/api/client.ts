@@ -79,8 +79,8 @@ function headers(extra?: Record<string, string>, windowId = WindowID): HeadersIn
   return { WindowID: windowId, ...extra };
 }
 
-export async function get<T = any>(url: string, signal?: AbortSignal, windowId?: string): Promise<T> {
-  return handle(await fetch(url, { headers: headers(undefined, windowId), credentials: "same-origin", signal }));
+export async function get<T = any>(url: string, signal?: AbortSignal, windowId?: string, keepalive?: boolean): Promise<T> {
+  return handle(await fetch(url, { headers: headers(undefined, windowId), credentials: "same-origin", signal, keepalive }));
 }
 
 export async function post<T = any>(url: string, body?: unknown, signal?: AbortSignal): Promise<T> {

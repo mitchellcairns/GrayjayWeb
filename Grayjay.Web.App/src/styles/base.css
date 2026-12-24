@@ -156,6 +156,8 @@ input, select, textarea { font-size: 16px; }
 .page {
   padding: calc(var(--topbar-h) + var(--safe-top) + 8px) calc(var(--page-pad) + var(--safe-right)) calc(var(--tabbar-h) + var(--mini-h) + var(--safe-bottom) + 24px) calc(var(--page-pad) + var(--safe-left) + var(--rail-w));
   max-width: calc(1600px + var(--rail-w));
+  /* Something too wide must never widen the page: on phones that also moves and crops the player and the tab bar. */
+  overflow-x: clip;
 }
 .page-title { font-size: 28px; font-weight: 750; letter-spacing: -0.02em; margin: 8px 0 16px; }
 .section-title { font-size: 18px; font-weight: 700; margin: 20px 0 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }

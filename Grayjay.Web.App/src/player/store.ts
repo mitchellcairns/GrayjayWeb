@@ -7,6 +7,7 @@ import { askAgain } from "../lib/askAgain";
 import { stored } from "../lib/stored";
 import { queue } from "./queue";
 import { offline } from "../lib/offline";
+import { resumeSpot, watched } from "../lib/watched";
 export { stored };
 
 export type PlayerMode = "closed" | "full" | "mini";
@@ -102,6 +103,14 @@ const SOURCE_TIMEOUTS = [6000, 12000, 30000];
 /** Worth one more try by itself: another load got in between, or the source hiccuped (as opposed to "not available"). */
 const isPassingError = (e: any) => e instanceof ApiError && (e.status === 409 || (e.status === 550 && e.title === "Video could not load"));
 
+interface PlayerView {
+  spot: () => number;
+  /** Tells the server where you are, for good (about to leave this video). */
+  save: () => void;
+  /** Go there and play. Also works while the video is still loading: it then starts there. */
+  seek: (seconds: number) => void;
+}
+
 interface NavBridge {
   setWatchParam: (url: string | null, replace: boolean) => void;
   back: () => void;
@@ -127,6 +136,20 @@ function createPlayerStore() {
    */
   const [mediaUrl, setMediaUrl] = createSignal<string | null>(null);
 
+  /** The player's own view of the current video (see VideoPlayer), which the element can't give while something loads. */
+  let playerView: PlayerView | null = null;
+  const spot = () => playerView?.spot() ?? 0;
+
+  /** Another video from here on: save where the current one was left, and show what's known about the new one. */
+  function switchTo(target: string, previewItem: Content | null, at?: number) {
+    playerView?.save();
+    batch(() => {
+      setPreview(previewItem);
+      setUrl(target);
+      setStartAt(at ?? resumeSpot(watched.at(target), previewItem?.duration));
+    });
+  }
+
   let nav: NavBridge | null = null;
   let openedViaPush = false;
   let loadToken = 0;
@@ -148,12 +171,13 @@ function createPlayerStore() {
     releaseLocal();
     localUrls = [file.src, ...(thumb ? [thumb] : [])];
     const timeout = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timeout")), ms))]);
-    const position = await timeout(historyApi.position(target), 1500).catch(() => 0) || it.position || 0;
+    // Watched with no connection: the server's position is the older one.
+    const position = (it.unsaved ? it.position : 0) || await timeout(historyApi.position(it.url), 1500).catch(() => 0) || it.position || 0;
     if (token !== loadToken) return true;
     setOnServer(false);
     setVideo(offline.toDetails(it, thumb));
     const duration = it.duration || 0;
-    setStartAt(startOverride ?? (position && (!duration || position < duration - 15) ? position : 0));
+    setStartAt(startOverride ?? resumeSpot(position, duration));
     setSource({ url: file.src, type: file.mime, videoIndex: -1, audioIndex: -1, subtitleIndex: -1 });
     setLoading(false);
     // Online: the description, comments, likes and Up next from the server (playback stays on the downloaded copy).
@@ -173,7 +197,7 @@ function createPlayerStore() {
     if (!v) throw new Error("This video couldn't be loaded. Its source may need you to sign in (Sources).");
     const duration = v.duration ?? 0;
     // Resume where you left off unless you'd finished it.
-    const startAt = startOverride ?? (position && duration && position < duration - 15 ? position : 0);
+    const startAt = startOverride ?? (duration ? resumeSpot(position, duration) : 0);
     // The source may have answered with another address for the same video (shorts): the server goes by that one.
     const loaded = v.url || target;
     const source = async () => {
@@ -341,12 +365,17 @@ function createPlayerStore() {
   function unlock() {
     const el = videoEl();
     // (Not at the end of a video, which needs no unlocking: it would start over for a moment.)
-    if (el && el.paused && !el.ended) el.play().then(() => el.pause()).catch(() => { });
+    // (With nothing loaded, play() only answers once the new video plays: that one mustn't be paused.)
+    if (el && el.paused && !el.ended) el.play().then(() => { if (mediaUrl() !== url()) el.pause(); }).catch(() => { });
   }
 
   return {
     mode, url, preview, video, source, startAt, loading, error, videoEl, setVideoEl, playing, setPlaying, started, setStarted, mediaUrl, setMediaUrl,
     reconnecting, prepared, prepare, onServer,
+    /** Where the current video is, or will start once it has loaded (seconds). */
+    spot,
+    seek: (seconds: number) => playerView?.seek(seconds),
+    bindPlayer(view: PlayerView | null) { playerView = view; },
     /** The address the server knows the current video by: usually url(), but a source can answer with another one. */
     serverUrl: () => video()?.url || url(),
 
@@ -356,15 +385,10 @@ function createPlayerStore() {
     open(target: string, previewItem?: Content, startAt?: number) {
       if (target !== url()) {
         unlock();
-        batch(() => {
-          setPreview(previewItem ?? null);
-          setUrl(target);
-        });
+        switchTo(target, previewItem ?? null, startAt);
         load(target, startAt);
       } else if (startAt != null) {
-        // Already loaded here: jump to the handed-over position.
-        const el = videoEl();
-        if (el) { el.currentTime = startAt; el.play().catch(() => { }); }
+        this.seek(startAt); // already here: jump to the handed-over position
       }
       setMode("full");
       openedViaPush = true;
@@ -379,11 +403,10 @@ function createPlayerStore() {
       if (mode() === "closed") { this.open(target, previewItem, startAt); return; }
       if (target !== url()) {
         unlock();
-        batch(() => { setPreview(previewItem ?? null); setUrl(target); });
+        switchTo(target, previewItem ?? null, startAt);
         load(target, startAt);
       } else if (startAt != null) {
-        const el = videoEl();
-        if (el) { el.currentTime = startAt; el.play().catch(() => { }); }
+        this.seek(startAt);
       }
       if (mode() === "full") nav?.setWatchParam(target, true);
     },
@@ -392,8 +415,7 @@ function createPlayerStore() {
     syncFromUrl(target: string | null) {
       if (target) {
         if (target !== url()) {
-          setPreview(null);
-          setUrl(target);
+          switchTo(target, null);
           load(target);
         }
         setMode("full");
@@ -428,8 +450,8 @@ function createPlayerStore() {
     },
 
     close() {
-      const el = videoEl();
-      el?.pause();
+      playerView?.save();
+      videoEl()?.pause();
       if (mode() === "full") {
         if (openedViaPush) { openedViaPush = false; nav?.back(); } else nav?.setWatchParam(null, true);
       }
@@ -441,6 +463,7 @@ function createPlayerStore() {
       batch(() => {
         setMode("closed");
         setUrl(null);
+        setMediaUrl(null);
         setVideo(null);
         setSource(null);
         setLoading(false);
@@ -479,8 +502,7 @@ function createPlayerStore() {
     /** Switch quality, audio track or captions: asks the server for a new proxied source, keeps position. */
     async selectSource(videoIndex: number, audioIndex: number, subtitleIndex = -1) {
       const u = video()?.url || url(); if (!u) return;
-      const el = videoEl();
-      setStartAt(el?.currentTime ?? 0);
+      setStartAt(spot());
       try {
         const src = await details.sourceProxy(u, videoIndex, audioIndex, subtitleIndex);
         setSource(src);

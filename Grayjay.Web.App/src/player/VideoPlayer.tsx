@@ -1,9 +1,10 @@
-import { For, JSX, Show, createEffect, createMemo, createResource, createSignal, on, onCleanup, onMount } from "solid-js";
+import { For, JSX, Show, batch, createEffect, createMemo, createResource, createSignal, on, onCleanup, onMount } from "solid-js";
 import type { SourceDescriptor, VideoDetails } from "../api";
 import { details as detailsApi } from "../api";
 import { bestThumbnail, formatDuration } from "../lib/format";
 import Icon from "../components/Icon";
 import { offline } from "../lib/offline";
+import { watched } from "../lib/watched";
 import { PreparedVideo, player, prefs } from "./store";
 import { keepAlive } from "./keepAlive";
 import { QueueButton } from "../components/GlobalSheets";
@@ -80,6 +81,8 @@ export default function VideoPlayer(props: {
   video: VideoDetails | null;
   startAt: number;
   poster?: string;
+  /** Known from the list it was opened from, before the video's details have loaded. */
+  duration?: number;
   mini: boolean;
   loading: boolean;
   error: string | null;
@@ -117,6 +120,16 @@ export default function VideoPlayer(props: {
   const [rate, setRate] = createSignal(prefs.rate());
   const [volume, setVolume] = createSignal(prefs.volume());
   const [muted, setMuted] = createSignal(prefs.muted());
+  /**
+   * [GrayjayWeb] The element holds the current video. Until the next one has loaded it still holds the last one, whose
+   * picture and time used to show under the new title.
+   */
+  const [fresh, setFresh] = createSignal(false);
+  /** Seeked while still loading: where it will start instead. */
+  const [pendingSeek, setPendingSeek] = createSignal<number | null>(null);
+  let lastSpot = 0; // for the moments the element has no position (switching quality, reconnecting)
+  let loadGen = 0; // a load that's been replaced must not start playing
+  const spot = () => pendingSeek() ?? seekTarget() ?? (!fresh() ? props.startAt || 0 : el.readyState > 0 ? el.currentTime : lastSpot);
   const [seekHint, setSeekHint] = createSignal<{ side: "left" | "right"; n: number } | null>(null);
 
   onMount(() => {
@@ -124,8 +137,13 @@ export default function VideoPlayer(props: {
     el.volume = Math.max(0, Math.min(1, prefs.volume()));
     el.muted = prefs.muted();
     player.setVideoEl(el);
+    player.bindPlayer({
+      spot,
+      save: () => reportProgress(true, true),
+      seek: (t) => { seekTo(t); if (fresh()) play(); else pendingAutoplay = true; },
+    });
   });
-  onCleanup(() => { player.setVideoEl(null); shakaPlayer?.destroy(); });
+  onCleanup(() => { player.setVideoEl(null); player.bindPlayer(null); shakaPlayer?.destroy(); });
 
   // ---------- Loading sources ----------
   async function ensureShaka() {
@@ -208,7 +226,7 @@ export default function VideoPlayer(props: {
     }
     const autoplay = pendingAutoplay ?? !wasPaused;
     pendingAutoplay = null;
-    loadSource(src, props.startAt || 0, autoplay);
+    loadSource(src, pendingSeek() ?? (props.startAt || 0), autoplay);
   }));
 
   async function loadSource(src: SourceDescriptor | null, start: number, autoplay: boolean) {
@@ -217,6 +235,8 @@ export default function VideoPlayer(props: {
     setSeekTarget(null);
     lastAutoplay = autoplay;
     if (!src) return;
+    const gen = ++loadGen;
+    lastSpot = start;
     player.setMediaUrl(player.url());
     try {
       if (isStreamType(src.type)) {
@@ -224,6 +244,7 @@ export default function VideoPlayer(props: {
         if (nativeHls) {
           setUsingShaka(false);
           await shakaPlayer?.unload();
+          if (gen !== loadGen) return;
           el.src = src.url;
           el.currentTime = start;
         } else {
@@ -235,6 +256,7 @@ export default function VideoPlayer(props: {
           // Managed Media Source (iOS 17.1+) requires remote playback to be disabled or an AirPlay alternative.
           if ((window as any).ManagedMediaSource && !(window as any).MediaSource) el.disableRemotePlayback = true;
           const p = await ensureShaka();
+          if (gen !== loadGen) return;
           // Audio only: Shaka skips the video streams entirely (no video data fetched). Audio is small, so buffer
           // minutes ahead: browsers may throttle network for a page whose screen is off.
           const audioOnly = prefs.audioOnly();
@@ -253,6 +275,7 @@ export default function VideoPlayer(props: {
             pre?.manager.destroy().catch(() => { });
             await p.load(src.url, start, src.type);
           }
+          if (gen !== loadGen) return;
           // Captions arrive as a text track inside the server's DASH manifest.
           const hasCaptions = (src.subtitleIndex ?? -1) >= 0;
           const tracks = p.getTextTracks?.() ?? [];
@@ -262,15 +285,16 @@ export default function VideoPlayer(props: {
       } else {
         setUsingShaka(false);
         await shakaPlayer?.unload();
+        if (gen !== loadGen) return;
         el.src = src.url;
-        el.addEventListener("loadedmetadata", () => { if (start) el.currentTime = start; }, { once: true });
+        el.addEventListener("loadedmetadata", () => { if (start && gen === loadGen) el.currentTime = start; }, { once: true });
       }
       el.playbackRate = rate();
       if (autoplay) await play();
       // Recovered but paused (or the browser wants a tap first): nothing more to wait for.
       if (recovering() && el.paused) setRecovering(false);
     } catch (e: any) {
-      if (e?.code === 7000) return; // Shaka LOAD_INTERRUPTED: something else is loading now
+      if (e?.code === 7000 || gen !== loadGen) return; // Shaka LOAD_INTERRUPTED: something else is loading now
       console.error("load", e);
       playbackFailed(e?.message ? `Couldn't start playback: ${e.message}` : `Couldn't start playback (${e?.code ?? "error"})`,
         HEALABLE.has(e?.category));
@@ -305,9 +329,7 @@ export default function VideoPlayer(props: {
       return;
     }
     if (!recovering()) {
-      const t = seekTarget() ?? el.currentTime;
-      if (t > 0) healAt = t;
-      else if (!player.started()) healAt = props.startAt || 0;
+      healAt = spot();
       healResume = player.started() ? !el.paused || waiting() : lastAutoplay;
     }
     healMessage = message;
@@ -323,8 +345,7 @@ export default function VideoPlayer(props: {
     if (healBusy || !src || !navigator.onLine) return; // offline: the "online" listener tries again
     healBusy = true;
     // What was already buffered may have kept playing since the error: carry on from there.
-    const t = seekTarget() ?? el.currentTime;
-    if (t > 0) healAt = t;
+    healAt = spot();
     try {
       if (player.isLocal()) await loadSource(src, healAt, healResume); // the downloaded copy: just open it again
       else {
@@ -352,8 +373,23 @@ export default function VideoPlayer(props: {
     document.removeEventListener("visibilitychange", healNow);
     clearTimeout(healTimer); clearTimeout(healOkTimer);
   });
-  // Another video: whatever was being recovered no longer matters.
-  createEffect(on(() => player.url(), () => { stopHealing(); healAt = 0; gaveUp = false; }, { defer: true }));
+  // Another video: whatever was being recovered (or still loading) no longer matters, and what you open plays.
+  createEffect(on(() => player.url(), (u) => {
+    stopHealing(); healAt = 0; gaveUp = false;
+    loadGen++;
+    lastSpot = 0;
+    pendingAutoplay = true;
+    batch(() => { setFresh(false); setPendingSeek(null); setSeekTarget(null); setScrub(null); setPlayError(null); });
+    if (!u) unload();
+  }, { defer: true }));
+  // Closed: let go of the video, or its picture (and a moment of its sound) comes back when the next one opens.
+  async function unload() {
+    const gen = loadGen;
+    try { await shakaPlayer?.unload(); } catch { }
+    if (gen !== loadGen || usingShaka()) return;
+    el.removeAttribute("src");
+    el.load();
+  }
   const onPlayingAgain = () => {
     keepAlive.stopSoon();
     if (!recovering() && !healAttempts) return;
@@ -366,8 +402,7 @@ export default function VideoPlayer(props: {
   const retryNow = (resume: boolean) => {
     gaveUp = false;
     if (props.error || !props.source) { player.retry(); return; }
-    const t = seekTarget() ?? el.currentTime;
-    if (t > 0) healAt = t;
+    healAt = spot();
     healResume = resume;
     healAttempts = 0;
     healMessage = playError() ?? "Playback error";
@@ -402,7 +437,7 @@ export default function VideoPlayer(props: {
     prefs.setAudioOnly(next);
     toast(next ? "Audio only: the screen can turn off" : "Video on", "info", 2000);
     if (!usingShaka() || !props.source) return; // direct files: video can't be dropped, only hidden
-    const t = seekTarget() ?? el.currentTime;
+    const t = spot();
     const resume = !el.paused || waiting();
     await loadSource(props.source, t, resume);
   };
@@ -417,10 +452,21 @@ export default function VideoPlayer(props: {
   }
   const toggle = () => (el.paused ? play() : el.pause());
 
+  const onMetadata = () => {
+    if (player.mediaUrl() !== player.url()) return; // the previous video, still loading
+    batch(() => { setTime(lastSpot); setBuffered(0); setFresh(true); });
+    // Seeked while it loaded: go there, once the player has gone to where it was told to start.
+    if (pendingSeek() != null) setTimeout(() => {
+      const t = pendingSeek();
+      setPendingSeek(null);
+      if (t != null && fresh() && Math.abs(t - el.currentTime) > 0.5) seekTo(t);
+    }, 0);
+  };
+
   // ---------- Smooth time (rAF while playing; timeupdate only fires ~4×/s) ----------
   let raf = 0;
   const tick = () => {
-    setTime(el.currentTime);
+    if (fresh()) setTime(spot());
     raf = requestAnimationFrame(tick);
   };
   createEffect(on(playing, (p) => {
@@ -428,6 +474,9 @@ export default function VideoPlayer(props: {
     if (p) raf = requestAnimationFrame(tick);
   }));
   onCleanup(() => cancelAnimationFrame(raf));
+
+  /** The element's own, or what the source says while it loads. */
+  const shownDuration = () => (fresh() && duration() > 0 ? duration() : props.video?.duration || props.duration || 0);
 
   const updateBuffered = () => {
     const b = el.buffered;
@@ -469,13 +518,14 @@ export default function VideoPlayer(props: {
     singleTapTimer = window.setTimeout(() => { if (controls()) setControls(false); else poke(); }, side === "center" ? 0 : 260);
   };
   const seekTo = (t: number) => {
-    const d = el.duration || duration() || 0;
+    const d = (fresh() && el.duration) || shownDuration();
     const target = Math.max(0, Math.min(d > 0 ? d - 0.25 : t, t));
+    if (!fresh()) { setPendingSeek(target); return; }
     setSeekTarget(target);
     el.currentTime = target;
     setTime(target);
   };
-  const seekBy = (d: number) => { seekTo((seekTarget() ?? el.currentTime) + d); poke(); };
+  const seekBy = (d: number) => { seekTo(spot() + d); poke(); };
 
   // ---------- Chapters & SponsorBlock segments ----------
   const [chapters] = createResource(() => (props.video ? player.url() : null), async (u) => {
@@ -498,6 +548,7 @@ export default function VideoPlayer(props: {
   const skippedOnce = new Set<string>();
   createEffect(on(() => player.url(), () => skippedOnce.clear()));
   const activeSegment = createMemo(() => {
+    if (!fresh()) return null;
     const t = time();
     return segments().find((c) => t >= c.timeStart && t < c.timeEnd - 0.3) ?? null;
   });
@@ -515,7 +566,7 @@ export default function VideoPlayer(props: {
   // ---------- Seek bar ----------
   const posFromX = (clientX: number) => {
     const r = bar.getBoundingClientRect();
-    return Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * (duration() || 0);
+    return Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * shownDuration();
   };
   // Touch scrubbing shows a "Cancel" drop target over the video: let go on it and nothing changes.
   const [touchScrub, setTouchScrub] = createSignal(false);
@@ -704,18 +755,26 @@ export default function VideoPlayer(props: {
 
   // ---------- Watch progress (history / resume) ----------
   let lastReport = 0;
-  const reportProgress = (force = false) => {
-    const u = player.url();
-    if (!u || u !== player.mediaUrl() || !isFinite(el.currentTime) || el.currentTime < 1) return;
+  /** `leaving`: this may be the last word on this video (switching, closing, the app going to the background). */
+  const reportProgress = (force = false, leaving = false) => {
+    const u = player.url(), at = el.currentTime;
+    if (!u || !fresh() || el.readyState === 0 || !isFinite(at) || at < 1) return;
     const now = Date.now();
     if (!force && now - lastReport < 10000) return;
     lastReport = now;
-    detailsApi.watchProgress(player.serverUrl() ?? u, el.currentTime).catch(() => { });
-    if (offline.has(u)) offline.setPosition(u, el.currentTime); // resume works offline too
+    const known = player.serverUrl() ?? u;
+    watched.set(known, at);
+    if (known !== u) watched.set(u, at);
+    // (A position the server missed while there was no connection is sent the same way: it may not have loaded the video.)
+    const local = offline.get(u);
+    const saved = detailsApi.watchProgress(known, at, (leaving || !!local?.unsaved) && !props.video?.isLive).catch(() => false);
+    if (local) saved.then((ok) => offline.setPosition(u, at, ok !== true)); // resume works offline too
   };
-  const onPageHide = () => reportProgress(true);
+  const onPageHide = () => reportProgress(true, true);
+  const onHidden = () => { if (document.visibilityState === "hidden") reportProgress(true, true); };
   addEventListener("pagehide", onPageHide);
-  onCleanup(() => removeEventListener("pagehide", onPageHide));
+  document.addEventListener("visibilitychange", onHidden);
+  onCleanup(() => { removeEventListener("pagehide", onPageHide); document.removeEventListener("visibilitychange", onHidden); });
 
   // ---------- Keyboard ----------
   const onKey = (e: KeyboardEvent) => {
@@ -801,8 +860,8 @@ export default function VideoPlayer(props: {
   };
   const setSpeed = (r: number) => { el.playbackRate = r; prefs.setRate(r); setMenu(null); };
 
-  const shownTime = () => scrub() ?? seekTarget() ?? time();
-  const pct = (t: number) => (duration() > 0 ? `${Math.min(100, (t / duration()) * 100)}%` : "0%");
+  const shownTime = () => scrub() ?? pendingSeek() ?? seekTarget() ?? (fresh() ? time() : props.startAt || 0);
+  const pct = (t: number) => { const d = shownDuration(); return d > 0 ? `${Math.min(100, (t / d) * 100)}%` : "0%"; };
 
   const MenuPanel = (p: { title: string; children: JSX.Element }) => (
     <div class="vp-menu" role="menu" onPointerUp={(e) => e.stopPropagation()}>
@@ -834,13 +893,14 @@ export default function VideoPlayer(props: {
         preload="auto"
         poster={props.poster}
         onPlay={() => { setPlaying(true); player.setPlaying(true); }}
-        onPause={() => { setPlaying(false); player.setPlaying(false); setTime(el.currentTime); reportProgress(true); }}
+        onPause={() => { setPlaying(false); player.setPlaying(false); if (fresh()) setTime(spot()); reportProgress(true); }}
         onWaiting={() => setWaiting(true)}
         onPlaying={() => { setWaiting(false); player.setStarted(true); onPlayingAgain(); }}
         onCanPlay={() => setWaiting(false)}
         onSeeking={() => setWaiting(true)}
-        onSeeked={() => { setWaiting(false); setSeekTarget(null); setTime(el.currentTime); updatePositionState(); }}
-        onTimeUpdate={() => { if (frozen() && el.currentTime !== stuckAt) setFrozen(false); if (!playing()) setTime(el.currentTime); updateBuffered(); reportProgress(); prepareNext(); }}
+        onSeeked={() => { setWaiting(false); setSeekTarget(null); if (fresh()) setTime(spot()); updatePositionState(); }}
+        onTimeUpdate={() => { if (frozen() && el.currentTime !== stuckAt) setFrozen(false); if (fresh()) { if (el.currentTime > 0) lastSpot = el.currentTime; if (!playing()) setTime(spot()); } updateBuffered(); reportProgress(); prepareNext(); }}
+        onLoadedMetadata={onMetadata}
         onDurationChange={() => { setDuration(isFinite(el.duration) ? el.duration : 0); updatePositionState(); }}
         onRateChange={() => { if (el.playbackRate > 0) setRate(el.playbackRate); updatePositionState(); }}
         onVolumeChange={() => { setVolume(el.volume); setMuted(el.muted); prefs.setVolume(el.volume); prefs.setMuted(el.muted); }}
@@ -854,6 +914,10 @@ export default function VideoPlayer(props: {
           playbackFailed("This video couldn't be played.", code === 2 || code === 3 || code === 4);
         }}
       />
+
+      <Show when={!fresh() && player.url()}>
+        <div class="vp-poster"><Show when={props.poster}><img src={props.poster} alt="" referrerpolicy="no-referrer" /></Show></div>
+      </Show>
 
       <Show when={prefs.audioOnly() && props.source}>
         <div class="vp-audio-cover" aria-hidden="true">
@@ -945,13 +1009,13 @@ export default function VideoPlayer(props: {
               role="slider"
               aria-label="Seek"
               aria-valuemin={0}
-              aria-valuemax={Math.floor(duration())}
+              aria-valuemax={Math.floor(shownDuration())}
               aria-valuenow={Math.floor(shownTime())}
               aria-valuetext={formatDuration(shownTime())}
               tabindex="0"
             >
               <div class="vp-bar-track">
-                <div class="vp-bar-buffer" style={{ width: pct(buffered()) }} />
+                <div class="vp-bar-buffer" style={{ width: fresh() ? pct(buffered()) : "0%" }} />
                 <div class="vp-bar-fill" style={{ width: pct(shownTime()) }} />
                 <For each={segments()}>{(c) => (
                   <div class="vp-bar-segment" title={segmentName(c.name)} style={{ left: pct(c.timeStart), width: `calc(${pct(c.timeEnd)} - ${pct(c.timeStart)})`, background: segmentColor(c.name) }} />
@@ -959,7 +1023,7 @@ export default function VideoPlayer(props: {
                 <For each={(chapters() ?? []).filter((c) => c.type === 0 && c.timeStart > 0)}>{(c) => <div class="vp-bar-tick" style={{ left: pct(c.timeStart) }} />}</For>
               </div>
               <div class="vp-bar-thumb" style={{ left: pct(shownTime()) }} />
-              <Show when={hover() && duration() > 0}>
+              <Show when={hover() && shownDuration() > 0}>
                 <div class="vp-bar-tip" style={{ left: `${hover()!.x}px` }}>
                   <Show when={chapterAt(hover()!.t)}><span class="vp-bar-tip-chapter">{chapterAt(hover()!.t)}</span></Show>
                   {formatDuration(hover()!.t) || "0:00"}
@@ -980,13 +1044,13 @@ export default function VideoPlayer(props: {
               </div>
               <span class="vp-time">
                 {formatDuration(shownTime()) || "0:00"}
-                <span class="faint"> / {formatDuration(duration()) || (props.video?.isLive ? "LIVE" : "0:00")}</span>
+                <span class="faint"> / {formatDuration(shownDuration()) || (props.video?.isLive ? "LIVE" : "0:00")}</span>
               </span>
               <div class="spacer" />
 
-              <Show when={props.onPrevious && (props.hasPreviousVideo || time() > 30)}>
-                <button class="icon-btn" aria-label={time() > 30 || !props.hasPreviousVideo ? "Back to start" : "Previous video"}
-                  title={time() > 30 || !props.hasPreviousVideo ? "Back to start (Shift+P)" : `Back to: ${props.previousTitle ?? "previous video"} (Shift+P)`}
+              <Show when={props.onPrevious && (props.hasPreviousVideo || shownTime() > 30)}>
+                <button class="icon-btn" aria-label={shownTime() > 30 || !props.hasPreviousVideo ? "Back to start" : "Previous video"}
+                  title={shownTime() > 30 || !props.hasPreviousVideo ? "Back to start (Shift+P)" : `Back to: ${props.previousTitle ?? "previous video"} (Shift+P)`}
                   onClick={() => { props.onPrevious!(); poke(); }}>
                   <Icon name="previous" />
                 </button>

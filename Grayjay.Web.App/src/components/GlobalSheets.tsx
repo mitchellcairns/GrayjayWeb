@@ -14,7 +14,7 @@ import { toast, toastAction, toastError } from "./Toasts";
 import "./GlobalSheets.css";
 import { ContinueBar } from "./Handoff";
 import { watchLater } from "../lib/watchLater";
-import { DOWNLOAD_QUALITIES, offline } from "../lib/offline";
+import { DOWNLOAD_QUALITIES, PermissionKind, offline } from "../lib/offline";
 import { stored } from "../lib/stored";
 
 /** Hide a creator everywhere, with Undo (it's easy to hit by accident). */
@@ -108,6 +108,27 @@ function DownloadSheet() {
             <Show when={lastQuality() === o.height}><Icon name="check" size={18} /></Show>
           </button>
         )}</For>
+      </div>
+    </Sheet>
+  );
+}
+
+/** Says what the browser is about to ask, before it does. */
+function PermissionSheet() {
+  const kind = createMemo<PermissionKind | null>((prev) => offline.permissionAsk() ?? prev, null);
+  return (
+    <Sheet open={!!offline.permissionAsk()} onClose={() => offline.answerPermission(false)}
+      title={kind() === "storage" ? "Keep your downloads" : "Download in the background"}>
+      <Show when={kind() === "storage"} fallback={<>
+        <p>Your browser may now ask if Grayjay can <b>download multiple files</b>. Tap <b>Allow</b>, and downloads finish even when the app is closed.</p>
+        <p class="muted" style={{ "font-size": "13px" }}>If you'd rather not, this download still works, but only while Grayjay is open.</p>
+      </>}>
+        <p>Your browser may now ask if Grayjay can <b>store data</b> on this device. Tap <b>Allow</b>, so it doesn't delete your downloads when space runs low.</p>
+        <p class="muted" style={{ "font-size": "13px" }}>If you'd rather not, the video is still saved.</p>
+      </Show>
+      <div class="row" style={{ gap: "8px", "margin-top": "16px" }}>
+        <button class="btn" style={{ flex: 1 }} onClick={() => offline.answerPermission(false)}>Not now</button>
+        <button class="btn primary" style={{ flex: 1 }} onClick={() => offline.answerPermission(true)}>Continue</button>
       </div>
     </Sheet>
   );
@@ -297,5 +318,5 @@ export function QueueButton(props: { class?: string }) {
 }
 
 export default function GlobalSheets() {
-  return (<><CardMenu /><QueueSheet /><DownloadSheet /><ContinueBar /></>);
+  return (<><CardMenu /><QueueSheet /><DownloadSheet /><PermissionSheet /><ContinueBar /></>);
 }
