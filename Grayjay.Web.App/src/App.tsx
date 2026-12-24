@@ -18,8 +18,23 @@ const Sources = lazy(page(() => import("./pages/Sources")));
 const Settings = lazy(page(() => import("./pages/Settings")));
 const Share = lazy(page(() => import("./pages/Share")));
 
+/**
+ * Is the server there, and is this device signed in? Asked again when there's no answer: a connection that died quietly
+ * (or an address that's only reachable at home) would otherwise leave the logo on screen until you refresh.
+ */
+async function askStatus() {
+  for (const wait of [5000, 10000]) {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), wait);
+    try { return await auth.status(abort.signal); }
+    catch { await new Promise((r) => setTimeout(r, 400)); }
+    finally { clearTimeout(timer); }
+  }
+  return null;
+}
+
 export default function App() {
-  const [status, { refetch }] = createResource(() => auth.status().catch(() => null));
+  const [status, { refetch }] = createResource(askStatus);
   const [forcedOut, setForcedOut] = createSignal(false);
 
   onMount(() => {

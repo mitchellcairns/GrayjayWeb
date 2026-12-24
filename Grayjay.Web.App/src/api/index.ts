@@ -1,5 +1,5 @@
 // Typed wrappers for the Grayjay server endpoints used by the PWA.
-import { get, post, del, q, upload, WindowID } from "./client";
+import { ApiError, get, post, del, q, upload, WindowID } from "./client";
 
 export interface PagerResult<T> { pagerID?: string; results: T[]; hasMore: boolean; exception?: any }
 
@@ -85,7 +85,7 @@ export interface AuthStatus { authenticated: boolean; authDisabled: boolean; pas
 export interface PairingLink { label: string; url: string; secure: boolean }
 export interface PairedDevice { id: string; name: string; created: string; lastSeen: string; method: string; current: boolean }
 export const auth = {
-  status: () => get<AuthStatus>("/auth/Status"),
+  status: (signal?: AbortSignal) => get<AuthStatus>("/auth/Status", signal),
   pair: (code: string, name?: string) => post<{ ok: boolean }>("/auth/Pair", { code, name }),
   login: (password: string, name?: string) => post<{ ok: boolean }>("/auth/Login", { password, name }),
   logout: () => post("/auth/Logout"),
@@ -99,6 +99,7 @@ export const home = {
   /** pluginId: only that source's home feed ([GrayjayWeb] source filter). */
   loadLazy: (pluginId?: string | null) => get<PagerResult<Content>>(`/home/HomeLoadLazy?initialPageSize=24${pluginId ? `&pluginId=${q(pluginId)}` : ""}`),
   next: () => get<PagerResult<Content>>("/home/HomeNextPage"),
+  current: () => get<PagerResult<Content>>("/home/HomeCurrent"),
 };
 
 export const subscriptions = {
@@ -175,8 +176,11 @@ export const details = {
   videoLoad: async (url: string, o: DetailsOptions = {}) => {
     const requestId = ++videoRequestId, win = o.windowId ?? detailsWindow;
     latestLoad[win] = requestId;
-    const result = await dget<{ video: VideoDetails; local?: any }>(`/details/VideoLoad?url=${q(url)}&requestId=${requestId}${o.preload ? "&preload=true" : ""}`, o.signal, win);
-    return { ...result, superseded: requestId !== latestLoad[win] };
+    const result = await dget<{ video: VideoDetails; local?: any; position?: number; superseded?: boolean }>(`/details/VideoLoad?url=${q(url)}&requestId=${requestId}${o.preload ? "&preload=true" : ""}`, o.signal, win);
+    const superseded = requestId !== latestLoad[win];
+    // The server let a load we don't know about go first (a duplicated tab shares its window ID): ask again.
+    if (result.superseded && !superseded) throw new ApiError("Another load of this window got in between", 409);
+    return { ...result, superseded };
   },
   videoClose: (windowId = detailsWindow) => { latestLoad[windowId] = ++videoRequestId; return dget(`/details/VideoClose?requestId=${videoRequestId}`, undefined, windowId); },
   /** The window that isn't showing the current video: for loading the next one ahead of time. */

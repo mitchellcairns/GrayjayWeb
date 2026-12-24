@@ -134,8 +134,10 @@ export default function VideoPlayer(props: {
       shakaPlayer = new shaka.Player();
       await shakaPlayer.attach(el);
       shakaPlayer.configure({
-        streaming: { bufferingGoal: 40, rebufferingGoal: 1.5, bufferBehind: 30, retryParameters: { maxAttempts: 5, baseDelay: 1000, backoffFactor: 2, timeout: 30000 } },
-        manifest: { retryParameters: { maxAttempts: 3, timeout: 30000 } },
+        // [GrayjayWeb] connectionTimeout: no answer at all, a connection that died quietly. Ask again soon
+        // (but the server needs time for a second try of its own, see HttpProxySession).
+        streaming: { bufferingGoal: 40, rebufferingGoal: 1.5, bufferBehind: 30, retryParameters: { maxAttempts: 5, baseDelay: 500, backoffFactor: 2, timeout: 30000, connectionTimeout: 12000 } },
+        manifest: { retryParameters: { maxAttempts: 4, baseDelay: 300, timeout: 30000, connectionTimeout: 12000 } },
         abr: { enabled: true },
       });
       shakaPlayer.addEventListener("error", (e: any) => {
@@ -293,9 +295,9 @@ export default function VideoPlayer(props: {
   };
   function playbackFailed(message: string, healable: boolean) {
     clearTimeout(healOkTimer);
-    // Before the video ever played, a couple of quick tries only: it may simply not be playable. (Unless the screen
+    // Before the video ever played, a few quick tries only: it may simply not be playable. (Unless the screen
     // is off: then it's more likely the phone's connection.)
-    const max = player.started() || document.visibilityState !== "visible" ? HEAL_DELAYS.length : 2;
+    const max = player.started() || document.visibilityState !== "visible" ? HEAL_DELAYS.length : 3;
     if (!healable || !props.source || healAttempts >= max) {
       stopHealing();
       gaveUp = healable && !!props.source;
@@ -480,7 +482,7 @@ export default function VideoPlayer(props: {
     try {
       let list: any[] | undefined;
       for (let tries = 0; ; tries++) {
-        try { list = await detailsApi.chapters(u!); break; }
+        try { list = await detailsApi.chapters(player.serverUrl() ?? u!); break; }
         catch (e) {
           // A video that started with no connection (screen off): its segments can still be skipped a bit later.
           if (!(e instanceof TypeError) || tries >= 5) throw e;
@@ -708,7 +710,7 @@ export default function VideoPlayer(props: {
     const now = Date.now();
     if (!force && now - lastReport < 10000) return;
     lastReport = now;
-    detailsApi.watchProgress(u, el.currentTime).catch(() => { });
+    detailsApi.watchProgress(player.serverUrl() ?? u, el.currentTime).catch(() => { });
     if (offline.has(u)) offline.setPosition(u, el.currentTime); // resume works offline too
   };
   const onPageHide = () => reportProgress(true);
@@ -845,11 +847,11 @@ export default function VideoPlayer(props: {
         onProgress={updateBuffered}
         onEnded={() => { setPlaying(false); reportProgress(true); if (props.onNext) holdAwake(); props.onEnded?.(); }}
         onError={() => {
-          // Shaka reports its own errors. Aborted loads (a new source) aren't failures. An unsupported source after the
-          // video already played is a stream link that stopped working, so that one is worth recovering too.
+          // Shaka reports its own errors. Aborted loads (a new source) aren't failures. "Unsupported" (4) is
+          // also what a stream link that doesn't work looks like, so that one is worth another try too.
           const code = el.error?.code ?? 0;
           if (usingShaka() || code === 1) return;
-          playbackFailed("This video couldn't be played.", code === 2 || code === 3 || (code === 4 && player.started()));
+          playbackFailed("This video couldn't be played.", code === 2 || code === 3 || code === 4);
         }}
       />
 

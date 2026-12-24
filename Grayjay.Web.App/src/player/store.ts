@@ -2,7 +2,7 @@
 import { batch, createRoot, createSignal } from "solid-js";
 import { Content, DetailsOptions, SourceDescriptor, VideoDetails, details, history as historyApi } from "../api";
 import { ApiError } from "../api/client";
-import { pickVideoIndex, targetHeight } from "../lib/quality";
+import { pickVideoIndex, sameAudioIndex, sameSubtitleIndex, sameVideoIndex, targetHeight } from "../lib/quality";
 import { stored } from "../lib/stored";
 import { queue } from "./queue";
 import { offline } from "../lib/offline";
@@ -91,6 +91,34 @@ const isConnectionError = (e: any) => e instanceof ApiError
   ? [408, 502, 503, 504].includes(e.status) || (e.status >= 520 && e.status <= 530)
   : e instanceof TypeError || e?.name === "AbortError" || e?.name === "NetworkError";
 
+/**
+ * [GrayjayWeb] A request can get stuck without failing: the phone's (or the tunnel's) connection died and nothing says
+ * so. Waiting a minute for it looked like a video that won't load, and it took a few refreshes to get past it. So ask
+ * again early, giving each try longer than the last. The server hands a repeated load the work that's already running.
+ */
+const LOAD_TIMEOUTS = [10000, 15000, 60000];
+const SOURCE_TIMEOUTS = [6000, 12000, 30000];
+async function askAgain<T>(timeouts: number[], outer: AbortSignal | undefined, ask: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  for (let i = 0; ; i++) {
+    const abort = new AbortController();
+    const stop = () => abort.abort();
+    outer?.addEventListener("abort", stop);
+    if (outer?.aborted) stop();
+    let stuck = false;
+    const timer = setTimeout(() => { stuck = true; stop(); }, timeouts[i]);
+    try {
+      return await ask(abort.signal);
+    } catch (e) {
+      if (!stuck || outer?.aborted || i >= timeouts.length - 1) throw e;
+    } finally {
+      clearTimeout(timer);
+      outer?.removeEventListener("abort", stop);
+    }
+  }
+}
+/** Worth one more try by itself: another load got in between, or the source hiccuped (as opposed to "not available"). */
+const isPassingError = (e: any) => e instanceof ApiError && (e.status === 409 || (e.status === 550 && e.title === "Video could not load"));
+
 interface NavBridge {
   setWatchParam: (url: string | null, replace: boolean) => void;
   back: () => void;
@@ -124,6 +152,9 @@ function createPlayerStore() {
   let localUrls: string[] = [];
   const releaseLocal = () => { localUrls.forEach((u) => URL.revokeObjectURL(u)); localUrls = []; };
 
+  /** The server has loaded this video too (not yet when a downloaded copy starts): comments and suggestions need that. */
+  const [onServer, setOnServer] = createSignal(true);
+
   /** Plays the copy on this device: no server needed. Details from the server are added when it's reachable. */
   async function loadLocal(token: number, target: string, startOverride?: number): Promise<boolean> {
     const it = offline.get(target);
@@ -136,6 +167,7 @@ function createPlayerStore() {
     const timeout = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timeout")), ms))]);
     const position = await timeout(historyApi.position(target), 1500).catch(() => 0) || it.position || 0;
     if (token !== loadToken) return true;
+    setOnServer(false);
     setVideo(offline.toDetails(it, thumb));
     const duration = it.duration || 0;
     setStartAt(startOverride ?? (position && (!duration || position < duration - 15) ? position : 0));
@@ -143,24 +175,29 @@ function createPlayerStore() {
     setLoading(false);
     // Online: the description, comments, likes and Up next from the server (playback stays on the downloaded copy).
     details.videoLoad(target).then(({ video: v, superseded }) => {
-      if (token === loadToken && v && !superseded) setVideo({ ...v, video: { videoSources: [], audioSources: [] } });
+      if (token === loadToken && v && !superseded) batch(() => { setVideo({ ...v, video: { videoSources: [], audioSources: [] } }); setOnServer(true); });
     }).catch(() => { });
     return true;
   }
 
-  /** Everything needed to play a video. Null when a newer load replaced this one. */
-  async function resolve(target: string, startOverride: number | undefined, o: DetailsOptions) {
-    const [{ video: v, superseded }, position] = await Promise.all([
-      details.videoLoad(target, o),
-      historyApi.position(target, o.signal).catch(() => 0),
-    ]);
+  /**
+   * Everything needed to play a video. Null when a newer load replaced this one. `like`: keep playing the same quality,
+   * audio track and captions as this (recovering); the tracks are looked up again because every load can list others.
+   */
+  async function resolve(target: string, startOverride: number | undefined, o: DetailsOptions, like?: { video: VideoDetails; source: SourceDescriptor }) {
+    const { video: v, superseded, position = 0 } = await askAgain(LOAD_TIMEOUTS, o.signal, (signal) => details.videoLoad(target, { ...o, signal }));
     if (superseded) return null;
     if (!v) throw new Error("This video couldn't be loaded. Its source may need you to sign in (Sources).");
     const duration = v.duration ?? 0;
     // Resume where you left off unless you'd finished it.
     const startAt = startOverride ?? (position && duration && position < duration - 15 ? position : 0);
+    // The source may have answered with another address for the same video (shorts): the server goes by that one.
+    const loaded = v.url || target;
     const source = async () => {
-      let [src, maxHeight] = await Promise.all([details.sourceAuto(target, o), targetHeight().catch(() => 0)]);
+      let [src, maxHeight] = await Promise.all([
+        askAgain(SOURCE_TIMEOUTS, o.signal, (signal) => details.sourceAuto(loaded, { ...o, signal })),
+        like ? 0 : targetHeight().catch(() => 0),
+      ]);
       const vi0 = src.videoIndex ?? -1;
       // Default quality for this device/connection (Settings → Playback quality).
       let vi = vi0 >= 0 && maxHeight > 0 ? pickVideoIndex(v.video?.videoSources ?? [], vi0, maxHeight) : vi0;
@@ -168,12 +205,18 @@ function createPlayerStore() {
       let si = src.subtitleIndex ?? -1;
       const pref = prefs.captions();
       const subs = v.subtitles ?? [];
-      if (pref !== "off" && subs.length && si < 0 && vi0 >= 0) {
+      let ai = src.audioIndex ?? -1;
+      if (like) {
+        const old = like.source, had = like.video;
+        if (vi0 >= 0) vi = sameVideoIndex(v.video?.videoSources ?? [], had.video?.videoSources?.[old.videoIndex ?? -1], vi0);
+        if (ai >= 0) ai = sameAudioIndex(v.video?.audioSources ?? [], had.video?.audioSources?.[old.audioIndex ?? -1], ai);
+        si = sameSubtitleIndex(subs, had.subtitles?.[old.subtitleIndex ?? -1]);
+      } else if (pref !== "off" && subs.length && si < 0 && vi0 >= 0) {
         si = subs.findIndex((s: any) => s.language && s.language === pref);
         if (si < 0 && pref === "on") si = 0;
       }
-      if (vi0 >= 0 && (vi !== vi0 || si !== (src.subtitleIndex ?? -1))) {
-        try { src = await details.sourceProxy(target, vi, src.audioIndex ?? -1, si, "", o); } catch { }
+      if (vi0 >= 0 && (vi !== vi0 || ai !== (src.audioIndex ?? -1) || si !== (src.subtitleIndex ?? -1))) {
+        try { src = await askAgain(SOURCE_TIMEOUTS, o.signal, (signal) => details.sourceProxy(loaded, vi, ai, si, "", { ...o, signal })); } catch { }
       }
       return src;
     };
@@ -199,7 +242,7 @@ function createPlayerStore() {
     preparing = job;
     job.promise = (async () => {
       try {
-        const signal = AbortSignal.timeout?.(60000);
+        const signal = AbortSignal.timeout?.(90000);
         const o = { windowId, preload: true, signal };
         const r = await resolve(target, startOverride, o);
         if (!r || preparing !== job) return;
@@ -244,6 +287,7 @@ function createPlayerStore() {
       // A prepared video replaces the old one directly, with no moment in between.
       if (!ready) setSource(null);
       setStarted(false);
+      setOnServer(true);
     });
     try {
       if (offline.has(target) && await loadLocal(token, target, startOverride)) return;
@@ -257,10 +301,11 @@ function createPlayerStore() {
         return;
       }
       if (ready) setSource(null); // it had expired
+      let triedPassing = false;
       for (let tries = 0; ; tries++) {
         const abort = new AbortController();
         const mine = attempt = { since: Date.now(), abort };
-        const timer = setTimeout(() => abort.abort(), 60000);
+        const timer = setTimeout(() => abort.abort(), 90000);
         try {
           const r = await resolve(target, startOverride, { signal: abort.signal });
           if (token !== loadToken || !r) return;
@@ -272,6 +317,13 @@ function createPlayerStore() {
           return;
         } catch (e: any) {
           if (token !== loadToken) return;
+          if (isPassingError(e) && !triedPassing) {
+            triedPassing = true;
+            tries--; // doesn't count as a connection problem
+            await new Promise((r) => setTimeout(r, 800));
+            if (token !== loadToken) return;
+            continue;
+          }
           if (!isConnectionError(e)) throw e;
           const max = document.visibilityState === "visible" ? LOAD_RETRIES_VISIBLE : LOAD_RETRY_DELAYS.length;
           if (tries >= max) { failedOffline = { url: target, startOverride }; throw new Error("Couldn't reach your server"); }
@@ -295,7 +347,7 @@ function createPlayerStore() {
   const tryAgainNow = () => {
     if (!navigator.onLine || document.visibilityState !== "visible") return;
     wakeRetry?.();
-    if (attempt && Date.now() - attempt.since > 10000) attempt.abort.abort();
+    if (attempt && Date.now() - attempt.since > 4000) attempt.abort.abort();
     const f = failedOffline;
     if (f && f.url === url() && error()) load(f.url, f.startOverride);
   };
@@ -311,7 +363,9 @@ function createPlayerStore() {
 
   return {
     mode, url, preview, video, source, startAt, loading, error, videoEl, setVideoEl, playing, setPlaying, started, setStarted, mediaUrl, setMediaUrl,
-    reconnecting, prepared, prepare,
+    reconnecting, prepared, prepare, onServer,
+    /** The address the server knows the current video by: usually url(), but a source can answer with another one. */
+    serverUrl: () => video()?.url || url(),
 
     bindNavigation(bridge: NavBridge) { nav = bridge; },
 
@@ -418,24 +472,21 @@ function createPlayerStore() {
     /**
      * [GrayjayWeb] Playback broke (a dropped connection while the screen was off, stream links that expired):
      * asks the server to load the video again, which gets fresh stream links, then plays the same tracks from `at`.
-     * The watch page keeps its details. Resolves false when another video has started meanwhile; throws when the
+     * The watch page keeps its details (only the lists of tracks are replaced: they can differ from load to load). Resolves false when another video has started meanwhile; throws when the
      * server can't be reached or the video can't be loaded.
      */
     async refresh(at: number): Promise<boolean> {
-      const target = url(), cur = source(), token = loadToken;
-      if (!target || !cur) return false;
-      const { video: v, superseded } = await details.videoLoad(target);
-      if (token !== loadToken || superseded) return false;
-      if (!v) throw new Error("This video couldn't be loaded again");
-      const vi = cur.videoIndex ?? -1, ai = cur.audioIndex ?? -1, si = cur.subtitleIndex ?? -1;
-      let src: SourceDescriptor;
-      try {
-        src = vi === -1 && ai === -1 ? await details.sourceAuto(target) : await details.sourceProxy(target, vi, ai, si);
-      } catch {
-        src = await details.sourceAuto(target);
-      }
+      const target = url(), cur = source(), old = video(), token = loadToken;
+      if (!target || !cur || !old) return false;
+      const r = await resolve(target, at, {}, { video: old, source: cur });
+      if (token !== loadToken || !r) return false;
+      const src = await r.source();
       if (token !== loadToken) return false;
-      batch(() => { setStartAt(at); setSource(src); });
+      batch(() => {
+        setVideo({ ...old, video: r.video.video, live: r.video.live, subtitles: r.video.subtitles });
+        setStartAt(at);
+        setSource(src);
+      });
       return true;
     },
 
@@ -444,7 +495,7 @@ function createPlayerStore() {
 
     /** Switch quality, audio track or captions: asks the server for a new proxied source, keeps position. */
     async selectSource(videoIndex: number, audioIndex: number, subtitleIndex = -1) {
-      const u = url(); if (!u) return;
+      const u = video()?.url || url(); if (!u) return;
       const el = videoEl();
       setStartAt(el?.currentTime ?? 0);
       try {

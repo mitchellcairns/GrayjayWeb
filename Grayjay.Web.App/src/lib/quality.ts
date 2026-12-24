@@ -87,3 +87,35 @@ export function pickVideoIndex(sources: any[], currentIndex: number, target: num
   if (fitting.length) return fitting[0].i;
   return pool.sort((a, b) => a.s.height - b.s.height)[0].i; // nothing that small: use the smallest available
 }
+
+// ---------- The same track in a newly loaded list ----------
+// [GrayjayWeb] Loading a video again can return different sources in another order (YouTube has several clients), so a
+// track is recognised by what it is, not by its number.
+const family = (s: any) => String(s?.codec ?? "").split(".")[0];
+function closest<T>(list: T[], score: (x: T) => number, distance: (x: T) => number): number {
+  let best = -1;
+  list.forEach((x, i) => {
+    if (best < 0 || score(x) > score(list[best]) || (score(x) === score(list[best]) && distance(x) < distance(list[best]))) best = i;
+  });
+  return best;
+}
+/** The video track most like `old`: the container and codec this browser was playing first, then the resolution. */
+export function sameVideoIndex(sources: any[], old: any, fallback: number): number {
+  if (!old || !sources.length) return fallback;
+  return closest(sources,
+    (s) => (s.container === old.container ? 8 : 0) + (family(s) === family(old) ? 4 : 0) + (s.height === old.height ? 2 : 0) + ((s.fps ?? 0) === (old.fps ?? 0) ? 1 : 0),
+    (s) => Math.abs((s.height ?? 0) - (old.height ?? 0)));
+}
+/** The audio track most like `old`: the language first, then the container and codec, then the bitrate. */
+export function sameAudioIndex(sources: any[], old: any, fallback: number): number {
+  if (!old || !sources.length) return fallback;
+  return closest(sources,
+    (s) => (s.language === old.language ? 8 : 0) + (s.container === old.container ? 4 : 0) + (family(s) === family(old) ? 2 : 0) + (!!s.original === !!old.original ? 1 : 0),
+    (s) => Math.abs((s.bitrate ?? 0) - (old.bitrate ?? 0)));
+}
+/** The same captions, or -1 (off) when they were off or aren't offered any more. */
+export function sameSubtitleIndex(subs: any[], old: any): number {
+  if (!old) return -1;
+  const exact = subs.findIndex((s) => s.language === old.language && s.name === old.name);
+  return exact >= 0 ? exact : subs.findIndex((s) => s.language && s.language === old.language);
+}

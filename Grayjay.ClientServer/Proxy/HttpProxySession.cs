@@ -368,12 +368,19 @@ namespace Grayjay.ClientServer.Proxy
                             break;
                         }
 
-                        var (c, s) = await OpenWriteConnectionAsync(parsedUrl.Scheme, parsedUrl.Host, parsedUrl.Port, _cancellationTokenSource.Token);
+                        // [GrayjayWeb] A request without a body is sent again when nothing answers (see SendWithoutBodyAsync).
+                        var hasBody = !_noBodyMethods.Contains(incomingRequest.Method) || incomingRequest.Headers.Contains("transfer-encoding")
+                            || (incomingRequest.Headers.TryGetFirst("content-length", out var bodyLength) && bodyLength != "0");
+                        var (c, openStream, answer) = hasBody
+                            ? await OpenForBodyAsync(parsedUrl.Scheme, parsedUrl.Host, parsedUrl.Port)
+                            : await SendWithoutBodyAsync(parsedUrl.Scheme, parsedUrl.Host, parsedUrl.Port, incomingRequest);
                         using var destinationClient = c;
-                        using var destinationStream = new HttpProxyStream(s);
+                        using var destinationStream = openStream;
 
-                        await destinationStream.WriteRequestAsync(incomingRequest, _cancellationTokenSource.Token);
-                        if (incomingRequest.Headers.TryGetFirst("transfer-encoding", out var te) && te == "chunked")
+                        if (hasBody)
+                            await destinationStream.WriteRequestAsync(incomingRequest, _cancellationTokenSource.Token);
+                        if (!hasBody) { }
+                        else if (incomingRequest.Headers.TryGetFirst("transfer-encoding", out var te) && te == "chunked")
                         {
                             await clientStream.TransferAllChunksAsync(destinationStream);
                             await destinationStream.FlushAsync(_cancellationTokenSource.Token);
@@ -390,7 +397,7 @@ namespace Grayjay.ClientServer.Proxy
                             break;
                         }
 
-                        returnedResponse = await destinationStream.ReadResponseHeadersAsync(_cancellationTokenSource.Token);
+                        returnedResponse = answer ?? await destinationStream.ReadResponseHeadersAsync(_cancellationTokenSource.Token);
                         
                         if(returnedResponse.StatusCode == 200 && registryEntry.RequestModifier != null && initialHeaders != null && initialHeaders.Contains("range") && !incomingRequest.Headers.Contains("range"))
                         {
@@ -533,21 +540,69 @@ namespace Grayjay.ClientServer.Proxy
             }
         }
 
+        // [GrayjayWeb] How long to wait for an answer (connection, TLS and response headers) before trying again.
+        private static readonly TimeSpan[] _answerTimeouts = [ TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(60) ];
+
+        /// <summary>
+        /// [GrayjayWeb] Every piece of video uses a new connection, and now and then one never gets an answer. Without a limit
+        /// the player just waited, and the video didn't start until you refreshed the page. A new connection works.
+        /// </summary>
+        private async Task<(TcpClient Client, HttpProxyStream Stream, HttpProxyResponse? Response)> SendWithoutBodyAsync(string scheme, string host, int port, HttpProxyRequest request)
+        {
+            for (int i = 0; ; i++)
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_cancellationTokenSource.Token);
+                timeout.CancelAfter(_answerTimeouts[i]);
+                TcpClient? client = null;
+                HttpProxyStream? stream = null;
+                try
+                {
+                    (client, var s) = await OpenWriteConnectionAsync(scheme, host, port, timeout.Token);
+                    stream = new HttpProxyStream(s);
+                    await stream.WriteRequestAsync(request, timeout.Token);
+                    await stream.FlushAsync(timeout.Token);
+                    return (client, stream, await stream.ReadResponseHeadersAsync(timeout.Token));
+                }
+                catch (Exception e)
+                {
+                    stream?.Dispose();
+                    client?.Dispose();
+                    if (i >= _answerTimeouts.Length - 1 || _cancellationTokenSource.IsCancellationRequested)
+                        throw;
+                    Logger.w(nameof(HttpProxySession), $"No answer from {host} ({(timeout.IsCancellationRequested ? $"{_answerTimeouts[i].TotalSeconds:0} s" : e.Message)}), trying a new connection");
+                }
+            }
+        }
+
+        private async Task<(TcpClient Client, HttpProxyStream Stream, HttpProxyResponse? Response)> OpenForBodyAsync(string scheme, string host, int port)
+        {
+            var (client, stream) = await OpenWriteConnectionAsync(scheme, host, port, _cancellationTokenSource.Token);
+            return (client, new HttpProxyStream(stream), null);
+        }
+
         private async Task<(TcpClient Client, Stream Stream)> OpenWriteConnectionAsync(string scheme, string host, int port, CancellationToken cancellationToken = default)
         {
             if (scheme == "http")
             {
                 var c = new TcpClient();
-                await c.ConnectAsync(host, port, cancellationToken);
+                try { await c.ConnectAsync(host, port, cancellationToken); } catch { c.Dispose(); throw; } // [GrayjayWeb]
                 return (c, c.GetStream());
             }
             else if (scheme == "https")
             {
                 var c = new TcpClient();
-                await c.ConnectAsync(host, port, cancellationToken);
-                var sslStream = new SslStream(c.GetStream());
-                await sslStream.AuthenticateAsClientAsync(host); //TODO: Add cancellation token?
-                return (c, sslStream);
+                try // [GrayjayWeb] cancellable
+                {
+                    await c.ConnectAsync(host, port, cancellationToken);
+                    var sslStream = new SslStream(c.GetStream());
+                    await sslStream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions() { TargetHost = host }, cancellationToken);
+                    return (c, sslStream);
+                }
+                catch
+                {
+                    c.Dispose();
+                    throw;
+                }
             }
             else
                 throw new NotImplementedException();

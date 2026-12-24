@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createResource, createSignal, on, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createResource, createSignal, on, onCleanup, onMount } from "solid-js";
 import { useNavigate } from "@solidjs/router";
 import { Content, ContentType, details, subscriptions } from "../api";
 import { bestThumbnail, formatAgo, formatCount, formatViews, joinDot } from "../lib/format";
@@ -129,21 +129,25 @@ export default function WatchOverlay() {
     { filter: (x) => x.contentType === ContentType.MEDIA },
   );
   const [recsFor, setRecsFor] = createSignal<string | null>(null);
-  const startRecs = () => {
+  const startRecs = async (tries = 0) => {
     const u = v()?.url;
-    if (!u || recsFor() === u) return;
+    // The server gives suggestions for the video it has loaded, which for a downloaded copy comes later (or never).
+    if (!u || recsFor() === u || !player.onServer()) return;
     setRecsFor(u);
-    recs.reload();
+    await recs.reload();
+    if (recs.error() && tries < 2) setTimeout(() => { if (recsFor() === u) { setRecsFor(null); startRecs(tries + 1); } }, 4000 * (tries + 1));
   };
-  createEffect(on(() => v()?.url, (u) => {
+  // (A memo: recovering from a playback error updates the details of the same video, which mustn't close anything.)
+  const videoUrl = createMemo(() => v()?.url);
+  createEffect(on(videoUrl, (u) => {
     setDescOpen(false);
     if (!u) return;
-    const t = setTimeout(startRecs, 8000);
+    const t = setTimeout(() => startRecs(), 8000);
     onCleanup(() => clearTimeout(t));
   }));
-  createEffect(on(() => player.started() || !!player.error(), (go) => {
+  createEffect(on(() => (player.started() || !!player.error()) && player.onServer(), (go) => {
     if (!go) return;
-    const t = setTimeout(startRecs, 1200); // let the first seconds buffer before anything else
+    const t = setTimeout(() => startRecs(), 1200); // let the first seconds buffer before anything else
     onCleanup(() => clearTimeout(t));
   }));
   const shownRecs = () => (recsFor() === v()?.url ? recs.items().filter((i) => !hidden.isHidden(i.author) && i.url !== player.url()) : []);
@@ -349,7 +353,8 @@ function Comments(props: { url: string }) {
     async () => { const r = await details.commentsLoad(); return { ...r, results: r.results.map((x: any) => x.object ?? x) }; },
     async () => { const r = await details.commentsNext(); return { ...r, results: r.results.map((x: any) => x.object ?? x) }; },
   );
-  pager.reload();
+  // Again when the next video starts while this is open. (Once the server has it: it gives its loaded video's comments.)
+  createEffect(on(() => (player.onServer() ? player.video()?.url : undefined), (u) => { if (u) pager.reload(); }));
   return (
     <div class="comments">
       <For each={pager.items()}>

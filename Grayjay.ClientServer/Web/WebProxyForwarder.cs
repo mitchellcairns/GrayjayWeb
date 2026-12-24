@@ -19,7 +19,9 @@ namespace Grayjay.ClientServer.Web
             AllowAutoRedirect = false,
             AutomaticDecompression = System.Net.DecompressionMethods.None,
             UseCookies = false,
-            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30)
+            // The internal proxy closes each connection after answering, without saying so. Reusing one that was just closed
+            // made requests fail now and then (502), so every request gets its own (loopback: costs nothing).
+            PooledConnectionLifetime = TimeSpan.Zero
         })
         {
             Timeout = Timeout.InfiniteTimeSpan
@@ -30,7 +32,7 @@ namespace Grayjay.ClientServer.Web
         {
             "Host", "Cookie", "Authorization", "Referer", "Origin", "Connection", "Keep-Alive", "Transfer-Encoding",
             "Upgrade", "Proxy-Connection", "TE", "Content-Length", "Content-Type", "X-Forwarded-For", "X-Forwarded-Proto",
-            "X-Forwarded-Host", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Sec-Fetch-User"
+            "X-Forwarded-Host", "X-Real-IP", "True-Client-IP", "Forwarded", "CDN-Loop", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Sec-Fetch-User"
         };
         private static readonly HashSet<string> _blockedResponseHeaders = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -57,7 +59,8 @@ namespace Grayjay.ClientServer.Web
             }
             foreach (var header in ctx.Request.Headers)
             {
-                if (_blockedRequestHeaders.Contains(header.Key))
+                // CF-*: Cloudflare Tunnel adds the visitor's address and country.
+                if (_blockedRequestHeaders.Contains(header.Key) || header.Key.StartsWith("CF-", StringComparison.OrdinalIgnoreCase))
                     continue;
                 request.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray());
             }
