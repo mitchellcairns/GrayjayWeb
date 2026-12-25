@@ -176,12 +176,13 @@ location / {
    Downloads don't need the app open: on Chrome/Edge/Brave/Samsung Internet (installed app over HTTPS) the copy to the
    phone is a Background Fetch (`public/bg-fetch-sw.js`), started right away against `/web/downloads/File?wait=1`, which
    the server holds until its download is done. Elsewhere (iPhone, Firefox, plain HTTP) the copy runs while the app is open
-   and continues from the last saved 8 MB piece when it's reopened. Chrome asks to "download multiple files" when a
+   and continues from the last saved 2 MB piece when it's reopened. Chrome asks to "download multiple files" when a
    Background Fetch starts without a tap just before it, so the app explains that first (`permission`, `explainFirst` in
    `src/lib/offline.ts`); never trigger a browser permission question without such an explanation.
    Until that question is answered Chrome never settles `backgroundFetch.fetch()` (nor any later one), and a locked phone can
    leave a connection open but silent, so every wait in `offline.ts` has a time limit, after which the app copies the file itself (and keeps doing so for that
-   download after reopening: `Meta.here`). Chrome runs one Background Fetch at a time, so one that's stuck holds up the rest.
+   download after reopening: `Meta.here`). Chrome on Android can accept Background Fetches and never start them: leftovers
+   with 0 bytes are taken over at once, and the app then avoids Background Fetch on that device for a week (`gj.bg.stalledAt`). Chrome runs one Background Fetch at a time, so one that's stuck holds up the rest.
    Each step is written to the server log as `[WebDownloads] Device [<video>] <step> (<app build>)`: look there first when
    someone says a download is stuck. Server downloads continue from partial files
    (`<file>.partial` markers in the downloads folder) after a dropped connection or a restart.

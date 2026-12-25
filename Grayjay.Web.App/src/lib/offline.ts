@@ -107,7 +107,8 @@ interface Pending { url: string; height: number; name: string }
 const readPending = (): Pending[] => { try { return JSON.parse(localStorage.getItem(PENDING_KEY) || "[]"); } catch { return []; } };
 const writePending = (p: Pending[]) => { try { localStorage.setItem(PENDING_KEY, JSON.stringify(p)); } catch { } };
 
-const CHUNK_FLUSH = 8 * 1024 * 1024;
+/** Small enough that a short look at the app gets something saved, even on a slow connection. */
+const CHUNK_FLUSH = 2 * 1024 * 1024;
 /** Nothing arriving for this long means the connection is dead (a locked phone or a network switch leaves it open but silent). */
 const SILENT_MS = 20000;
 /** The first answer may take longer: the server may still be joining video and audio. */
@@ -116,8 +117,12 @@ const ANSWER_MS = 90000;
 const BG_START_MS = 15000;
 /** A background download with the file ready on the server and no progress for this long is taken over by the app. */
 const BG_STALL_MS = 45000;
-/** The same for one started earlier (the app was reopened) that hasn't got a single byte yet: it had its chance. */
-const BG_LEFTOVER_MS = 8000;
+/** The same for one that hasn't got a single byte (the server may still be joining video and audio). */
+const BG_NOTHING_MS = 20000;
+/** Chrome on some phones accepts background downloads and then never starts them. After that the app does the copying for a while. */
+const BG_STALLED_KEY = "gj.bg.stalledAt", BG_AVOID_MS = 7 * 24 * 3600 * 1000;
+const browserStalls = () => { try { return Date.now() - +(localStorage.getItem(BG_STALLED_KEY) ?? 0) < BG_AVOID_MS; } catch { return false; } };
+const browserStalled = () => { try { localStorage.setItem(BG_STALLED_KEY, String(Date.now())); } catch { } };
 /** How long the browser gets to say what it's downloading. */
 const BG_ANSWER_MS = 5000;
 const BG_PREFIX = "gj-dl:";
@@ -242,7 +247,7 @@ function createOffline() {
   });
 
   /**
-   * Copies the server's file here in 8 MB pieces stored as they arrive, so a dropped connection, a locked phone or a
+   * Copies the server's file here in 2 MB pieces stored as they arrive, so a dropped connection, a locked phone or a
    * closed app carries on from the last piece instead of starting over.
    */
   async function fetchFile(url: string, meta: Meta, onProgress: (received: number, total: number) => void): Promise<{ blob: Blob; mime: string }> {
@@ -355,7 +360,9 @@ function createOffline() {
   async function followBackground(url: string, bg: any, leftover: boolean, size?: number): Promise<BgResult> {
     const reg = await orAfter<any, null>(bg.get(BG_PREFIX + url), BG_ANSWER_MS, null);
     if (!reg) return { ok: !!byUrl(url), error: "The background download stopped" };
-    let seen = -1, movedAt = Date.now(), unknown = 0;
+    // Started earlier, nothing arrived, and no other one is moving: it had its chance, so no more waiting for it.
+    let hopeless = leftover && reg.downloaded === 0 && !bgMovedAt;
+    let seen = hopeless ? 0 : -1, movedAt = Date.now(), unknown = 0;
     const onProgress = () => {
       if (reg.downloaded > 0) setJob(url, { phase: "device", progress: size ? Math.min(1, reg.downloaded / size) : 0, detail: "Saving to this device (continues if you close the app)" });
       if (reg.result === "failure") bgWaiters.get(url)?.({ ok: false, error: reg.failureReason || "failed", aborted: reg.failureReason === "aborted" });
@@ -375,6 +382,7 @@ function createOffline() {
               unknown = 0;
               size = s.size || size;
               ready = s.state === "ready";
+              if (!ready) hopeless = false; // it was waiting for the server
               if (reg.downloaded === 0) setJob(url, ready ? { phase: "device", progress: 0, detail: "Waiting for your browser to save it" }
                 : { phase: "server", progress: s.progress, detail: s.state === "error" ? "Interrupted on your server; retrying" : "Downloading on your server (continues if you close the app)" });
             } catch (e: any) {
@@ -382,14 +390,15 @@ function createOffline() {
               else if (reg.downloaded === 0) setJob(url, { detail: "No answer from your server; trying again" });
             }
             onProgress();
-            await sleep(url, 2000);
+            await sleep(url, hopeless ? 200 : 2000);
             await refresh();
             if (byUrl(url)) { resolve({ ok: true }); return; }
             // Not counted: no connection, the server still busy, or the app asleep in between.
             const gone = unknown >= 2;
             if (reg.downloaded > 0 && reg.downloaded !== seen) bgMovedAt = Date.now();
             if (!gone && (!ready || reg.downloaded !== seen || Date.now() - asked > 15000)) { seen = reg.downloaded; movedAt = Date.now(); }
-            else if (gone || Date.now() - Math.max(movedAt, bgMovedAt) > (leftover && reg.downloaded === 0 ? BG_LEFTOVER_MS : BG_STALL_MS)) {
+            else if (gone || Date.now() - Math.max(movedAt, bgMovedAt) > (hopeless ? 0 : reg.downloaded === 0 ? BG_NOTHING_MS : BG_STALL_MS)) {
+              if (!gone && reg.downloaded === 0) browserStalled();
               resolve({ ok: false, error: gone ? "the server doesn't have it" : `the browser stalled at ${reg.downloaded} bytes` });
               reg.abort().catch(() => { });
               return;
@@ -452,6 +461,8 @@ function createOffline() {
 
       // The browser's own downloader: carries on with the app closed, then the service worker stores the file.
       const bg = await backgroundFetcher();
+      if (browserStalls()) here = meta.here = true;
+      if (bg && here) orAfter<any, null>(bg.get(BG_PREFIX + url), BG_ANSWER_MS, null).then((r) => r?.abort()).catch(() => { }); // not both
       const already = !!bg && !here && !!(await orAfter(bg.get(BG_PREFIX + url).catch(() => undefined), BG_ANSWER_MS, undefined));
       const stayOpen = " (keep the app open)";
       note(meta.name, `${auto ? "picked up" : "asked for"}: server ${s.state}; ${here ? "copying in the app" : already ? "the browser has it" : bg ? `browser permission ${await permission("background-fetch")}` : "no background downloads"}`);
@@ -557,6 +568,7 @@ function createOffline() {
         const bg = await backgroundFetcher();
         const ids: string[] | null = bg ? await orAfter<string[], null>(bg.getIds(), BG_ANSWER_MS, null) : [];
         const active = new Set<string>((ids ?? []).filter((id: string) => id.startsWith(BG_PREFIX)).map((id: string) => id.slice(BG_PREFIX.length)));
+        for (const id of active) if ((await orAfter<any, null>(bg.get(BG_PREFIX + id), BG_ANSWER_MS, null))?.downloaded > 0) bgMovedAt = Date.now();
         for (const m of await allMeta()) {
           if (!m.background || byUrl(m.url) || running.has(m.url)) continue;
           const takeOver = (why: string) => { // carry on here while the app is open
