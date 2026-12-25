@@ -43,6 +43,19 @@ namespace Grayjay.ClientServer.Web
             public long? Size { get; set; }
         }
 
+        /// <summary>A step of a download on a device, for the log (the device itself can't be looked at from here).</summary>
+        public class DeviceNote
+        {
+            public string? Name { get; set; }
+            public string? Step { get; set; }
+            public string? Build { get; set; }
+        }
+        private static string OneLine(string? s, int max)
+        {
+            var clean = new string((s ?? "").Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim();
+            return clean.Length > max ? clean[..max] : clean;
+        }
+
         private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
         private static readonly ConcurrentDictionary<string, SemaphoreSlim> FileLocks = new();
 
@@ -308,6 +321,12 @@ namespace Grayjay.ClientServer.Web
             {
                 try { return Results.Json(Start(url, height ?? 720)); }
                 catch (Exception e) { return Results.BadRequest(new { error = e.Message }); }
+            });
+            // (A warning, because those are what the log keeps by default.)
+            app.MapPost("/web/downloads/Note", (DeviceNote n) =>
+            {
+                Logger.w(nameof(WebDownloads), $"Device [{OneLine(n.Name, 120)}] {OneLine(n.Step, 200)} ({OneLine(n.Build, 40)})");
+                return Results.Ok(true);
             });
             app.MapPost("/web/downloads/Remove", (string url) => { Remove(url); return Results.Ok(true); });
 
